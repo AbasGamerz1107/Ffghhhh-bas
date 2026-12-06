@@ -247,6 +247,7 @@ private fun BasuniScenApp(
                 when (currentTab) {
                     AppTab.DIAGNOSA -> DiagnosaScreen(
                         uiState = uiState,
+                        history = history,
                         onRefreshUsb = viewModel::refreshUsbDevices,
                         onConnectFtdi = viewModel::connectOrRequestPermission,
                         onDisconnectFtdi = viewModel::disconnectFtdi,
@@ -258,6 +259,7 @@ private fun BasuniScenApp(
                         onToggleLiveScan = viewModel::toggleLivePolling,
                         onResetTpsHistory = viewModel::clearTpsHistory,
                         onReadDtc = viewModel::readDtc,
+                        onReadDtcHistory = viewModel::readDtcHistory,
                         onRequestClearDtc = viewModel::requestClearDtcDialog,
                         onConfirmClearDtc = viewModel::confirmClearDtc,
                         onDismissClearDtc = viewModel::dismissClearDtcDialog,

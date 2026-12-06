@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.ShowChart
@@ -66,6 +67,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.ScanHistoryRecord
 import com.example.kline.DtcEntry
 import com.example.kline.LiveEngineData
 import com.example.kline.MotorcycleModel
@@ -83,6 +85,7 @@ import java.util.Locale
 @Composable
 fun DiagnosaScreen(
     uiState: ScannerUiState,
+    history: List<ScanHistoryRecord>,
     onRefreshUsb: () -> Unit,
     onConnectFtdi: () -> Unit,
     onDisconnectFtdi: () -> Unit,
@@ -94,6 +97,7 @@ fun DiagnosaScreen(
     onToggleLiveScan: () -> Unit,
     onResetTpsHistory: () -> Unit,
     onReadDtc: () -> Unit,
+    onReadDtcHistory: () -> Unit,
     onRequestClearDtc: () -> Unit,
     onConfirmClearDtc: () -> Unit,
     onDismissClearDtc: () -> Unit,
@@ -102,6 +106,7 @@ fun DiagnosaScreen(
     var openMenuBrand by remember { mutableStateOf<VehicleBrand?>(null) }
     var isLiveMenuOpen by rememberSaveable { mutableStateOf(false) }
     var showTpsGraphSheet by remember { mutableStateOf(false) }
+    var showDtcHistorySheet by remember { mutableStateOf(false) }
     val diag = uiState.diagnosticState
     val live = diag.liveData
 
@@ -204,10 +209,12 @@ fun DiagnosaScreen(
                 // Switch & Indicator Flags Strip
                 SwitchStatusStrip(live = live)
 
-                // DTC Fault Code Reader & Clearer
+                // DTC Fault Code Reader, History & Clearer
                 DtcSectionCard(
                     diag = diag,
+                    dtcHistoryCount = history.count { it.actionType.startsWith("DTC_") },
                     onReadDtc = onReadDtc,
+                    onCheckDtcHistory = { showDtcHistorySheet = true },
                     onRequestClearDtc = onRequestClearDtc,
                 )
             }
@@ -241,6 +248,17 @@ fun DiagnosaScreen(
             onToggleLiveScan = onToggleLiveScan,
             onResetGraph = onResetTpsHistory,
             onDismiss = { showTpsGraphSheet = false },
+        )
+    }
+
+    if (showDtcHistorySheet) {
+        RiwayatDtcBottomSheet(
+            moto = uiState.selectedMotorcycle,
+            diag = diag,
+            history = history,
+            isFtdiConnected = uiState.usbState is UsbConnectionState.Connected,
+            onReadHistoryFromEcu = onReadDtcHistory,
+            onDismiss = { showDtcHistorySheet = false },
         )
     }
 
@@ -326,8 +344,8 @@ private fun DiagnosaLandingOverview() {
                 ) {
                     LandingFeatureTile(
                         icon = Icons.Default.Search,
-                        title = "Baca & Hapus DTC",
-                        desc = "Cek kode kerusakan MIL & reset memori ECU",
+                        title = "Baca, Hapus & Riwayat DTC",
+                        desc = "Cek kode aktif, riwayat DTC ECU & kamus MIL Honda/Yamaha",
                         tint = CautionAmber,
                         modifier = Modifier.weight(1f),
                     )
@@ -1063,7 +1081,9 @@ private fun StatusChip(
 @Composable
 private fun DtcSectionCard(
     diag: DiagnosticUiState,
+    dtcHistoryCount: Int,
     onReadDtc: () -> Unit,
+    onCheckDtcHistory: () -> Unit,
     onRequestClearDtc: () -> Unit,
 ) {
     Card(
@@ -1111,6 +1131,33 @@ private fun DtcSectionCard(
                     Spacer(Modifier.width(6.dp))
                     Text("HAPUS DTC")
                 }
+            }
+
+            OutlinedButton(
+                onClick = onCheckDtcHistory,
+                enabled = !diag.isBusyDtc,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("check_dtc_history_button"),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, DiagnosticCyanBright.copy(alpha = 0.65f)),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.History,
+                    contentDescription = null,
+                    tint = DiagnosticCyanBright,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = if (dtcHistoryCount > 0) {
+                        "CEK RIWAYAT DTC ($dtcHistoryCount)"
+                    } else {
+                        "CEK RIWAYAT DTC"
+                    },
+                    color = DiagnosticCyanBright,
+                )
             }
 
             if (diag.isBusyDtc) {

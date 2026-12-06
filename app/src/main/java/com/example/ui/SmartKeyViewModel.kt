@@ -550,6 +550,91 @@ class SmartKeyViewModel(application: Application) : AndroidViewModel(application
                             snackbarMessage = statusMsg,
                         )
                     }
+                    val ts = historyTimeFormat.format(Date())
+                    val dtcSummary = if (res.dtcs.isEmpty()) {
+                        "DTC Bersih / Normal"
+                    } else {
+                        res.dtcs.joinToString(", ") { d ->
+                            val tag = if (d.isHistory) "Riwayat" else "Aktif"
+                            "${d.code} ($tag)"
+                        }
+                    }
+                    settingsRepo.appendHistory(
+                        ScanHistoryRecord(
+                            id = System.currentTimeMillis(),
+                            timestamp = ts,
+                            modelName = moto.name,
+                            chassisCode = moto.chassisCode,
+                            actionType = "DTC_READ",
+                            idTagNineDigits = dtcSummary,
+                            rawHex = "${moto.brand.label} • ${res.dtcs.size} kode",
+                        ),
+                    )
+                }
+
+                is DtcReadResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            diagnosticState = it.diagnosticState.copy(
+                                isBusyDtc = false,
+                                dtcStatusMessage = null,
+                                liveError = res.message,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun readDtcHistory() {
+        stopLivePolling()
+        val moto = _uiState.value.selectedMotorcycle
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    diagnosticState = it.diagnosticState.copy(
+                        isBusyDtc = true,
+                        dtcStatusMessage = "Mengecek riwayat kode kerusakan (History DTC) di memori ECU ${moto.brand.label}...",
+                        liveError = null,
+                    ),
+                )
+            }
+            when (val res = klineSession.readHistoryDtcCodes(moto, settings.value)) {
+                is DtcReadResult.Success -> {
+                    val statusMsg = if (res.dtcs.isEmpty()) {
+                        "Riwayat DTC pada memori ECU ${moto.brand.label} kosong / bersih."
+                    } else {
+                        "Ditemukan ${res.dtcs.size} riwayat kode kerusakan tersimpan di ECU."
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isEcuConnected = true,
+                            diagnosticState = it.diagnosticState.copy(
+                                isBusyDtc = false,
+                                dtcs = res.dtcs,
+                                dtcStatusMessage = statusMsg,
+                            ),
+                            snackbarMessage = statusMsg,
+                        )
+                    }
+                    val ts = historyTimeFormat.format(Date())
+                    val dtcSummary = if (res.dtcs.isEmpty()) {
+                        "Riwayat ECU Kosong / Bersih"
+                    } else {
+                        res.dtcs.joinToString(", ") { "${it.code} (${it.title})" }
+                    }
+                    settingsRepo.appendHistory(
+                        ScanHistoryRecord(
+                            id = System.currentTimeMillis(),
+                            timestamp = ts,
+                            modelName = moto.name,
+                            chassisCode = moto.chassisCode,
+                            actionType = "DTC_HISTORY",
+                            idTagNineDigits = dtcSummary,
+                            rawHex = "${moto.brand.label} • Cek Riwayat ECU",
+                        ),
+                    )
                 }
 
                 is DtcReadResult.Error -> {
@@ -605,6 +690,18 @@ class SmartKeyViewModel(application: Application) : AndroidViewModel(application
                         snackbarMessage = msg,
                     )
                 }
+                val ts = historyTimeFormat.format(Date())
+                settingsRepo.appendHistory(
+                    ScanHistoryRecord(
+                        id = System.currentTimeMillis(),
+                        timestamp = ts,
+                        modelName = moto.name,
+                        chassisCode = moto.chassisCode,
+                        actionType = "DTC_CLEAR",
+                        idTagNineDigits = "Memori DTC Direset / MIL Mati",
+                        rawHex = "${moto.brand.label} • Clear DTC",
+                    ),
+                )
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(

@@ -35,6 +35,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -43,6 +47,8 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.example.data.ScanHistoryRecord
 import com.example.kline.KlineSettings
+import com.example.ui.theme.CautionAmber
+import com.example.ui.theme.DiagnosticCyanBright
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.VerifiedEmerald
 import kotlin.math.roundToInt
@@ -59,6 +65,14 @@ fun HistorySettingsScreen(
     modifier: Modifier = Modifier,
 ) {
     val clipboard = LocalClipboardManager.current
+    var historyFilter by remember { mutableStateOf("ALL") } // ALL, SMARTKEY, DTC
+    val filteredHistory = remember(history, historyFilter) {
+        when (historyFilter) {
+            "SMARTKEY" -> history.filter { !it.actionType.startsWith("DTC_") }
+            "DTC" -> history.filter { it.actionType.startsWith("DTC_") }
+            else -> history
+        }
+    }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -78,7 +92,7 @@ fun HistorySettingsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "RIWAYAT READ & RENEW (${history.size})",
+                        text = "RIWAYAT SMARTKEY & DTC (${filteredHistory.size})",
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onBackground,
                     )
@@ -92,7 +106,28 @@ fun HistorySettingsScreen(
                 }
             }
 
-            if (history.isEmpty()) {
+            item {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = historyFilter == "ALL",
+                        onClick = { historyFilter = "ALL" },
+                        label = { Text("Semua (${history.size})") },
+                    )
+                    FilterChip(
+                        selected = historyFilter == "DTC",
+                        onClick = { historyFilter = "DTC" },
+                        label = { Text("Riwayat DTC (${history.count { it.actionType.startsWith("DTC_") }})") },
+                        modifier = Modifier.testTag("filter_history_dtc"),
+                    )
+                    FilterChip(
+                        selected = historyFilter == "SMARTKEY",
+                        onClick = { historyFilter = "SMARTKEY" },
+                        label = { Text("SmartKey (${history.count { !it.actionType.startsWith("DTC_") }})") },
+                    )
+                }
+            }
+
+            if (filteredHistory.isEmpty()) {
                 item {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -109,7 +144,7 @@ fun HistorySettingsScreen(
                             )
                             Spacer(Modifier.width(12.dp))
                             Text(
-                                text = "Belum ada riwayat pembacaan atau renew ID Tag. Semua hasil sukses otomatis tercatat di sini.",
+                                text = "Belum ada riwayat pembacaan DTC atau SmartKey pada kategori ini. Semua hasil sukses otomatis tercatat di sini.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -117,9 +152,20 @@ fun HistorySettingsScreen(
                     }
                 }
             } else {
-                items(history, key = { it.id }) { item ->
-                    val isRenew = item.actionType == "RENEW"
-                    val badgeColor = if (isRenew) VerifiedEmerald else MaterialTheme.colorScheme.primary
+                items(filteredHistory, key = { it.id }) { item ->
+                    val isDtc = item.actionType.startsWith("DTC_")
+                    val badgeColor = when (item.actionType) {
+                        "RENEW", "DTC_CLEAR" -> VerifiedEmerald
+                        "DTC_HISTORY" -> DiagnosticCyanBright
+                        "DTC_READ" -> CautionAmber
+                        else -> MaterialTheme.colorScheme.primary
+                    }
+                    val badgeText = when (item.actionType) {
+                        "DTC_READ" -> "BACA DTC"
+                        "DTC_HISTORY" -> "RIWAYAT DTC"
+                        "DTC_CLEAR" -> "HAPUS DTC"
+                        else -> item.actionType
+                    }
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -138,7 +184,7 @@ fun HistorySettingsScreen(
                                         shape = RoundedCornerShape(6.dp),
                                     ) {
                                         Text(
-                                            text = item.actionType,
+                                            text = badgeText,
                                             style = MaterialTheme.typography.labelSmall,
                                             color = badgeColor,
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
@@ -153,13 +199,17 @@ fun HistorySettingsScreen(
                                 }
                                 Spacer(Modifier.height(4.dp))
                                 Text(
-                                    text = "ID Tag: ${item.idTagNineDigits}",
-                                    fontFamily = JetBrainsMonoFamily,
+                                    text = if (isDtc) {
+                                        "Hasil: ${item.idTagNineDigits}"
+                                    } else {
+                                        "ID Tag: ${item.idTagNineDigits}"
+                                    },
+                                    fontFamily = if (isDtc) MaterialTheme.typography.bodyLarge.fontFamily else JetBrainsMonoFamily,
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = badgeColor,
                                 )
                                 Text(
-                                    text = "${item.timestamp} • RAW: ${item.rawHex}",
+                                    text = "${item.timestamp} • ${item.rawHex}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -171,7 +221,7 @@ fun HistorySettingsScreen(
                                 },
                                 modifier = Modifier.minimumInteractiveComponentSize(),
                             ) {
-                                Icon(Icons.Default.ContentCopy, contentDescription = "Salin ID Tag")
+                                Icon(Icons.Default.ContentCopy, contentDescription = "Salin catatan")
                             }
                         }
                     }

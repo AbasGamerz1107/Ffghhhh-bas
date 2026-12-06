@@ -396,6 +396,55 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
     }
 
     /**
+     * Queries stored / historical DTC fault codes specifically from Honda ECM (Table 0x74) or Yamaha ECU.
+     */
+    suspend fun readHistoryDtcCodes(
+        model: MotorcycleModel,
+        settings: KlineSettings,
+    ): DtcReadResult = withContext(Dispatchers.IO) {
+        if (!ftdiDriver.isOpen) {
+            return@withContext DtcReadResult.Error("FTDI belum terhubung.")
+        }
+        try {
+            if (model.brand == VehicleBrand.HONDA) {
+                if (activeDiagProtocol == null && !initializeHondaKlineBus(settings)) {
+                    return@withContext DtcReadResult.Error("ECM Honda tidak merespon inisialisasi K-Line.")
+                }
+                activeDiagProtocol = DiagnosticProtocolType.HONDA_PGM_FI_KLINE
+                val historyRx = transceive(LiveDiagnosticProtocol.HONDA_READ_DTC_HISTORY, settings, "Honda Riwayat DTC")
+                if (historyRx.isEmpty()) {
+                    return@withContext DtcReadResult.Error("Tidak ada respon Riwayat DTC dari ECM Honda.")
+                }
+                val dtcs = LiveDiagnosticProtocol.decodeHondaDtcs(historyRx, isHistory = true)
+                appendLog(LogDirection.SUCCESS, "Cek Riwayat DTC Honda selesai (${dtcs.size} kode tersimpan).")
+                DtcReadResult.Success(dtcs.distinctBy { it.code })
+            } else {
+                val proto = activeDiagProtocol ?: initializeYamahaKlineBus(model.diagnosticProtocol, settings)
+                    ?: return@withContext DtcReadResult.Error("ECU Yamaha tidak merespon inisialisasi K-Line.")
+                activeDiagProtocol = proto
+                val cmd = if (proto == DiagnosticProtocolType.YAMAHA_KWP2000_EURO5) {
+                    LiveDiagnosticProtocol.YAMAHA_KWP_READ_DTC
+                } else {
+                    LiveDiagnosticProtocol.YAMAHA_CLASSIC_READ_DTC
+                }
+                val rx = transceive(cmd, settings, "Yamaha Riwayat DTC")
+                if (rx.isEmpty()) {
+                    return@withContext DtcReadResult.Error("Tidak ada respon Riwayat DTC dari ECU Yamaha.")
+                }
+                val allDtcs = LiveDiagnosticProtocol.decodeYamahaDtcs(rx)
+                val historyDtcs = allDtcs.filter { it.isHistory }.ifEmpty {
+                    allDtcs.map { it.copy(isHistory = true) }
+                }
+                appendLog(LogDirection.SUCCESS, "Cek Riwayat DTC Yamaha selesai (${historyDtcs.size} kode).")
+                DtcReadResult.Success(historyDtcs)
+            }
+        } catch (e: IOException) {
+            activeDiagProtocol = null
+            DtcReadResult.Error("Error USB FTDI: ${e.message}")
+        }
+    }
+
+    /**
      * Clears stored DTC fault codes on Honda or Yamaha ECU.
      */
     suspend fun clearDtcCodes(
