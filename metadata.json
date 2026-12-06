@@ -1,0 +1,6 @@
+{
+  "name": "Basuni Scen OTG",
+  "description": "Aplikasi Android pembaca (Read) dan pengosongan (Renew) 9 digit ID Tag SmartKey semua motor Honda Keyless via USB OTG FTDI dan modul K-Line.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
