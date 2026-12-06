@@ -1,0 +1,144 @@
+name: Publish Prebuilt Debug APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - apk-distribution/app-debug.apk
+      - apk-distribution/app-debug.apk.sha256
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate-and-publish-apk:
+    name: Validate & Publish Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate prebuilt APK and SHA-256 checksum
+        id: validate
+        run: |
+          set -euo pipefail
+          APK_FILE="apk-distribution/app-debug.apk"
+          SHA_FILE="apk-distribution/app-debug.apk.sha256"
+
+          if [ ! -s "$APK_FILE" ]; then
+            echo "::error::Missing or empty prebuilt APK at $APK_FILE"
+            exit 1
+          fi
+
+          if [ ! -s "$SHA_FILE" ]; then
+            echo "::error::Missing or empty checksum file at $SHA_FILE"
+            exit 1
+          fi
+
+          if ! grep -Eq '^[a-fA-F0-9]{64}[[:space:]]+(\./)?app-debug\.apk$' "$SHA_FILE"; then
+            echo "::error::$SHA_FILE must reference app-debug.apk in sha256sum format"
+            exit 1
+          fi
+
+          (
+            cd apk-distribution
+            sha256sum -c app-debug.apk.sha256
+          )
+
+          unzip -tq "$APK_FILE"
+          unzip -l "$APK_FILE" AndroidManifest.xml > /dev/null
+
+          ACTUAL_SHA256="$(sha256sum "$APK_FILE" | awk '{print $1}')"
+          ACTUAL_SIZE_BYTES="$(wc -c < "$APK_FILE" | tr -d '[:space:]')"
+          ACTUAL_SIZE_HUMAN="$(du -h "$APK_FILE" | awk '{print $1}')"
+
+          echo "sha256=$ACTUAL_SHA256" >> "$GITHUB_OUTPUT"
+          echo "size_bytes=$ACTUAL_SIZE_BYTES" >> "$GITHUB_OUTPUT"
+          echo "size_human=$ACTUAL_SIZE_HUMAN" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release and upload APK
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APK_SHA256: ${{ steps.validate.outputs.sha256 }}
+          APK_SIZE_BYTES: ${{ steps.validate.outputs.size_bytes }}
+          APK_SIZE_HUMAN: ${{ steps.validate.outputs.size_human }}
+        run: |
+          set -euo pipefail
+          TAG_NAME="debug-apk-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          RELEASE_TITLE="Basuni Scen OTG Debug APK (${TAG_NAME})"
+          NOTES_FILE="$(mktemp)"
+
+          printf '%s\n' \
+            "Pre-built Android Debug APK (compiled in native Android build environment)." \
+            "" \
+            "- **Application:** Basuni Scen OTG" \
+            "- **Application ID:** \`com.aistudio.hondascan.klinez\`" \
+            "- **Variant:** debug (APK Signature Scheme v2)" \
+            "- **APK Size:** ${APK_SIZE_BYTES} bytes (${APK_SIZE_HUMAN})" \
+            "- **SHA-256:** \`${APK_SHA256}\`" > "$NOTES_FILE"
+
+          RELEASE_URL="$(
+            gh release create "$TAG_NAME" \
+              "apk-distribution/app-debug.apk#app-debug.apk" \
+              "apk-distribution/app-debug.apk.sha256#app-debug.apk.sha256" \
+              --target "$GITHUB_SHA" \
+              --title "$RELEASE_TITLE" \
+              --notes-file "$NOTES_FILE" \
+              --latest
+          )"
+          rm -f "$NOTES_FILE"
+
+          echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "release_url=$RELEASE_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Write workflow summary
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          VALIDATE_OUTCOME: ${{ steps.validate.outcome }}
+          RELEASE_OUTCOME: ${{ steps.release.outcome }}
+          REPO_SLUG: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_URL: ${{ steps.release.outputs.release_url }}
+          APK_SHA256: ${{ steps.validate.outputs.sha256 }}
+          APK_SIZE_BYTES: ${{ steps.validate.outputs.size_bytes }}
+          APK_SIZE_HUMAN: ${{ steps.validate.outputs.size_human }}
+        run: |
+          {
+            if [ "$VALIDATE_OUTCOME" = "success" ] && [ "$RELEASE_OUTCOME" = "success" ]; then
+              DIRECT_URL="https://github.com/${REPO_SLUG}/releases/latest/download/app-debug.apk"
+              echo "### APK Distribution Release: SUCCESSFUL"
+              echo ""
+              echo "| Field | Value |"
+              echo "| --- | --- |"
+              echo "| Status | SUCCESSFUL |"
+              echo "| Application | Basuni Scen OTG |"
+              echo "| Application ID | \`com.aistudio.hondascan.klinez\` |"
+              echo "| Release Tag | \`${RELEASE_TAG}\` |"
+              echo "| APK Size | ${APK_SIZE_BYTES} bytes (${APK_SIZE_HUMAN}) |"
+              echo "| SHA-256 | \`${APK_SHA256}\` |"
+              echo "| GitHub Release Page | ${RELEASE_URL} |"
+              echo "| Direct APK Download | ${DIRECT_URL} |"
+            else
+              FAILED_STAGE="unknown"
+              if [ "$VALIDATE_OUTCOME" != "success" ]; then
+                FAILED_STAGE="APK & SHA-256 Validation (${VALIDATE_OUTCOME})"
+              elif [ "$RELEASE_OUTCOME" != "success" ]; then
+                FAILED_STAGE="GitHub Release Creation & Upload (${RELEASE_OUTCOME})"
+              fi
+              echo "### APK Distribution Release: FAILED"
+              echo ""
+              echo "- **Job Status:** ${JOB_STATUS}"
+              echo "- **Failed Stage:** ${FAILED_STAGE}"
+              echo "- No release was created or modified because validation/publication did not complete."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
