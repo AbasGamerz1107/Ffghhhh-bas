@@ -212,4 +212,77 @@ class LiveDiagnosticProtocolTest {
         assertTrue(leanAfr!! > 15.3)
         assertEquals("IRIT (LEAN)", leanCond)
     }
+
+    @Test
+    fun `decodeYamahaLiveFrame supports 5B 6B 3B-header 1s-comp and alt KWP2000 ECU IDs`() {
+        // 1) 5-byte Yamaha FI Classic stream: [RPM/100=14 (1400), Speed=0, Fault=15, Temp=115 (75C), 1s-comp CS]
+        val body5 = byteArrayOf(14, 0, 15, 115)
+        val sum5 = body5.sumOf { it.toInt() and 0xFF } and 0xFF
+        val csOnesComp = (sum5 xor 0xFF).toByte()
+        val live5 = LiveDiagnosticProtocol.decodeYamahaLiveFrame(byteArrayOf(0x00) + body5 + csOnesComp, "12:03:00")
+        assertNotNull(live5)
+        assertEquals(1400, live5!!.rpm)
+        assertEquals(0, live5.speedKmh)
+        assertEquals(75, live5.ectCelsius)
+        assertEquals(true, live5.milOn)
+
+        // 2) 6-byte Yamaha FI Classic stream with header [01, RPM_Hi, RPM_Lo, Fault, Temp, KWP_CS]
+        val body6Hdr = byteArrayOf(0x01, 0x05, 0xDC.toByte(), 0x00, 120) // RPM=1500, Fault=0, ECT=80C
+        val live6Hdr = LiveDiagnosticProtocol.decodeYamahaLiveFrame(
+            body6Hdr + LiveDiagnosticProtocol.computeKwpChecksum(body6Hdr),
+            "12:03:01",
+        )
+        assertNotNull(live6Hdr)
+        assertEquals(1500, live6Hdr!!.rpm)
+        assertEquals(80, live6Hdr.ectCelsius)
+        assertEquals(false, live6Hdr.milOn)
+
+        // 3) 6-byte compact Yamaha stream without header: [RPM_Hi, RPM_Lo, TPS, Temp, Batt, XOR_CS]
+        val body6Raw = byteArrayOf(0x06, 0x40, 51, 118, 125) // RPM=1600, TPS~20%, ECT=78C, Batt=12.5V
+        var xor6 = 0
+        for (b in body6Raw) xor6 = xor6 xor (b.toInt() and 0xFF)
+        val live6Raw = LiveDiagnosticProtocol.decodeYamahaLiveFrame(body6Raw + xor6.toByte(), "12:03:02")
+        assertNotNull(live6Raw)
+        assertEquals(1600, live6Raw!!.rpm)
+        assertEquals(20.0, live6Raw.tpsPercent!!, 0.2)
+        assertEquals(78, live6Raw.ectCelsius)
+        assertEquals(12.5, live6Raw.batteryVoltage!!, 0.05)
+
+        // 4) 3-byte Classic header [02, 01, 00, ...] + 0x61 byte inside MAP (97 kPa) must not falsely shift KWP offset
+        val bodyClassic3Hdr = byteArrayOf(
+            0x02, 0x01, 0x00,
+            0x05, 0x78,          // RPM = 1400
+            51,                  // TPS ~20%
+            122,                 // ECT = 82C
+            68,                  // IAT = 28C
+            0x61,                // MAP = 97 kPa (0x61 in payload!)
+            126,                 // Batt = 12.6V
+        )
+        val liveClassic3Hdr = LiveDiagnosticProtocol.decodeYamahaLiveFrame(
+            bodyClassic3Hdr + LiveDiagnosticProtocol.computeKwpChecksum(bodyClassic3Hdr),
+            "12:03:03",
+        )
+        assertNotNull(liveClassic3Hdr)
+        assertEquals(1400, liveClassic3Hdr!!.rpm)
+        assertEquals(97, liveClassic3Hdr.mapKpa)
+        assertEquals(12.6, liveClassic3Hdr.batteryVoltage!!, 0.05)
+
+        // 5) KWP2000 response from ECU ID 0x11
+        val bodyKwp11 = byteArrayOf(
+            0x89.toByte(), 0xF1.toByte(), 0x11, 0x61, 0x01,
+            0x05, 0xDC.toByte(), // RPM=1500
+            25,                  // TPS~10%
+            120,                 // ECT=80C
+            70,                  // IAT=30C
+            96,                  // MAP=96
+            129.toByte(),        // Batt=12.9V
+        )
+        val liveKwp11 = LiveDiagnosticProtocol.decodeYamahaLiveFrame(
+            bodyKwp11 + LiveDiagnosticProtocol.computeKwpChecksum(bodyKwp11),
+            "12:03:04",
+        )
+        assertNotNull(liveKwp11)
+        assertEquals(1500, liveKwp11!!.rpm)
+        assertEquals(12.9, liveKwp11.batteryVoltage!!, 0.05)
+    }
 }

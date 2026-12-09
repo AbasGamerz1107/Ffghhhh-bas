@@ -62,11 +62,21 @@ object LiveDiagnosticProtocol {
         return (xor and 0xFF) == (fullFrame.last().toInt() and 0xFF)
     }
 
+    fun verifyOnesCompChecksum(fullFrame: ByteArray): Boolean {
+        if (fullFrame.size < 4) return false
+        var sum = 0
+        for (i in 0 until fullFrame.size - 1) {
+            sum += (fullFrame[i].toInt() and 0xFF)
+        }
+        return ((sum and 0xFF) xor 0xFF) == (fullFrame.last().toInt() and 0xFF)
+    }
+
     fun verifyAnyChecksum(fullFrame: ByteArray): Boolean {
         if (fullFrame.size < 4) return false
         return verifyKwpChecksum(fullFrame) ||
             HondaKlineProtocol.verifyChecksum(fullFrame) ||
-            verifyXorChecksum(fullFrame)
+            verifyXorChecksum(fullFrame) ||
+            verifyOnesCompChecksum(fullFrame)
     }
 
     // === Honda Live Data & DTC Frames ===
@@ -79,11 +89,31 @@ object LiveDiagnosticProtocol {
 
     // === Yamaha KWP2000 & Classic FI Frames ===
     val YAMAHA_KWP_START_COMM = buildKwpFrame(0x81, 0x12, 0xF1, 0x81)
+    val YAMAHA_KWP_START_11 = buildKwpFrame(0x81, 0x11, 0xF1, 0x81)
+    val YAMAHA_KWP_START_10 = buildKwpFrame(0x81, 0x10, 0xF1, 0x81)
     val YAMAHA_KWP_ALT_START = buildKwpFrame(0xC1, 0x33, 0xF1, 0x81)
     val YAMAHA_KWP_READ_DATA_01 = buildKwpFrame(0x82, 0x12, 0xF1, 0x21, 0x01)
     val YAMAHA_KWP_READ_DATA_02 = buildKwpFrame(0x82, 0x12, 0xF1, 0x21, 0x02)
+    val YAMAHA_KWP_READ_DATA_00 = buildKwpFrame(0x82, 0x12, 0xF1, 0x21, 0x00)
+    val YAMAHA_KWP_READ_11_01 = buildKwpFrame(0x82, 0x11, 0xF1, 0x21, 0x01)
+    val YAMAHA_KWP_READ_10_01 = buildKwpFrame(0x82, 0x10, 0xF1, 0x21, 0x01)
     val YAMAHA_KWP_READ_DTC = buildKwpFrame(0x84, 0x12, 0xF1, 0x18, 0x00, 0xFF, 0x00)
     val YAMAHA_KWP_CLEAR_DTC = buildKwpFrame(0x83, 0x12, 0xF1, 0x14, 0xFF, 0x00)
+
+    val YAMAHA_KWP_START_CANDIDATES = listOf(
+        YAMAHA_KWP_START_COMM,
+        YAMAHA_KWP_ALT_START,
+        YAMAHA_KWP_START_11,
+        YAMAHA_KWP_START_10,
+    )
+
+    val YAMAHA_KWP_POLL_CANDIDATES = listOf(
+        YAMAHA_KWP_READ_DATA_01,
+        YAMAHA_KWP_READ_DATA_02,
+        YAMAHA_KWP_READ_DATA_00,
+        YAMAHA_KWP_READ_11_01,
+        YAMAHA_KWP_READ_10_01,
+    )
 
     // Yamaha Classic 16040 / 15625 bps single-wire diagnostic query frames
     val YAMAHA_CLASSIC_INIT = byteArrayOf(0x80.toByte(), 0x01, 0x00, 0x81.toByte())
@@ -94,19 +124,32 @@ object LiveDiagnosticProtocol {
     val YAMAHA_CLASSIC_INIT_CANDIDATES = listOf(
         YAMAHA_CLASSIC_INIT,
         YAMAHA_CLASSIC_POLL_LIVE,
+        byteArrayOf(0x01),
+        byteArrayOf(0x02),
+        byteArrayOf(0x80.toByte()),
+        byteArrayOf(0xFE.toByte()),
         byteArrayOf(0x01, 0x01, 0x00, 0x02),
         YAMAHA_KWP_START_COMM,
+        YAMAHA_KWP_START_11,
+        YAMAHA_KWP_START_10,
         YAMAHA_KWP_ALT_START,
     )
 
     val YAMAHA_CLASSIC_POLL_CANDIDATES = listOf(
         YAMAHA_CLASSIC_POLL_LIVE,
         YAMAHA_CLASSIC_INIT,
+        byteArrayOf(0x01),
+        byteArrayOf(0x02),
+        byteArrayOf(0x80.toByte()),
+        byteArrayOf(0xFE.toByte()),
+        byteArrayOf(0x05),
         byteArrayOf(0x01, 0x01, 0x00, 0x02),
         HondaKlineProtocol.buildFrame(0x80, 0x01, 0x00),
         HondaKlineProtocol.buildFrame(0x02, 0x01, 0x00),
         YAMAHA_KWP_READ_DATA_01,
         YAMAHA_KWP_READ_DATA_02,
+        YAMAHA_KWP_READ_11_01,
+        YAMAHA_KWP_READ_10_01,
     )
 
     val YAMAHA_CLASSIC_DTC_CANDIDATES = listOf(
@@ -114,6 +157,8 @@ object LiveDiagnosticProtocol {
         byteArrayOf(0x80.toByte(), 0x02, 0x00, 0x82.toByte()),
         byteArrayOf(0x01, 0x02, 0x00, 0x03),
         YAMAHA_KWP_READ_DTC,
+        buildKwpFrame(0x84, 0x11, 0xF1, 0x18, 0x00, 0xFF, 0x00),
+        buildKwpFrame(0x84, 0x10, 0xF1, 0x18, 0x00, 0xFF, 0x00),
     )
 
     val YAMAHA_CLASSIC_CLEAR_DTC_CANDIDATES = listOf(
@@ -154,16 +199,26 @@ object LiveDiagnosticProtocol {
         return null
     }
 
+    private fun hasRealPayloadData(slice: ByteArray): Boolean {
+        if (slice.size < 4) return false
+        var nonTrivial = 0
+        for (i in 0 until slice.size - 1) {
+            val b = slice[i].toInt() and 0xFF
+            if (b != 0x00 && b != 0xFF) nonTrivial++
+        }
+        return nonTrivial >= 1
+    }
+
     /**
      * Extracts a checksum-validated Yamaha KWP2000 or Classic FI frame from a raw RX buffer.
      */
-    fun extractYamahaValidSubframe(rxRaw: ByteArray, minSize: Int = 6): ByteArray? {
+    fun extractYamahaValidSubframe(rxRaw: ByteArray, minSize: Int = 5): ByteArray? {
         if (rxRaw.size < minSize) return null
         val trimmed = trimLeadingGlitch(rxRaw)
-        if (trimmed.size >= minSize && verifyAnyChecksum(trimmed)) {
+        if (trimmed.size >= minSize && verifyAnyChecksum(trimmed) && hasRealPayloadData(trimmed)) {
             return trimmed
         }
-        if (verifyAnyChecksum(rxRaw)) {
+        if (verifyAnyChecksum(rxRaw) && hasRealPayloadData(rxRaw)) {
             return rxRaw
         }
         // Scan for embedded valid KWP2000 or Classic length-framed packets
@@ -194,7 +249,27 @@ object LiveDiagnosticProtocol {
                 for (sz in candidateSizes) {
                     if (sz >= minSize && i + sz <= rxRaw.size) {
                         val slice = rxRaw.copyOfRange(i, i + sz)
-                        if (verifyAnyChecksum(slice)) return slice
+                        val sumExclFirst = if (sz >= 6 && b0 in setOf(0x02, 0x55, 0xAA, 0x80)) {
+                            var s = 0
+                            for (k in 1 until sz - 1) s += (slice[k].toInt() and 0xFF)
+                            (s and 0xFF) == (slice.last().toInt() and 0xFF)
+                        } else {
+                            false
+                        }
+                        if ((verifyAnyChecksum(slice) || sumExclFirst) && hasRealPayloadData(slice)) return slice
+                    }
+                }
+            }
+        }
+        // 4) Sliding window for fixed 6-byte or 5-byte Yamaha YDS / stream telemetry frames
+        if (minSize <= 6) {
+            for (winSize in listOf(6, 5)) {
+                if (winSize >= minSize && rxRaw.size >= winSize) {
+                    for (i in 0..(rxRaw.size - winSize)) {
+                        val slice = rxRaw.copyOfRange(i, i + winSize)
+                        if (verifyAnyChecksum(slice) && hasRealPayloadData(slice)) {
+                            return slice
+                        }
                     }
                 }
             }
@@ -311,29 +386,99 @@ object LiveDiagnosticProtocol {
     }
 
     /**
-     * Decodes Yamaha KWP2000 (0x61 0x01/0x02) or Yamaha Classic FI response into LiveEngineData.
+     * Decodes Yamaha KWP2000 (0x61 0x01/0x02), Classic multi-byte, or 5/6-byte stream response into LiveEngineData.
      */
     fun decodeYamahaLiveFrame(rxFrame: ByteArray, timestamp: String): LiveEngineData? {
-        val frame = extractYamahaValidSubframe(rxFrame, minSize = 7) ?: return null
+        val frame = extractYamahaValidSubframe(rxFrame, minSize = 5) ?: return null
 
         // Reject KWP2000 Negative Response (0x7F)
         val firstHeader = frame[0].toInt() and 0xFF
         val kwpNackIdx = frame.indexOfFirst { (it.toInt() and 0xFF) == 0x7F }
         if (kwpNackIdx in 1..4 && frame.size <= 8) return null
 
+        // Compact 5-byte or 6-byte Yamaha FI Classic YDS/dash stream telemetry packets:
+        // 5-byte: [RPM/100, Speed, Fault/Flags, Temp(+40/C), CS]
+        // 6-byte: [Hdr(01/02/55/80/AA), RPM_Hi, RPM_Lo, Fault/Flags, Temp(+40/C), CS] or [RPM_Hi, RPM_Lo, TPS, Temp, Batt, CS]
+        if (frame.size in 5..6) {
+            fun f8(idx: Int): Int = frame[idx].toInt() and 0xFF
+            if (frame.size == 5) {
+                val b0 = f8(0)
+                val b1 = f8(1)
+                val b2 = f8(2)
+                val b3 = f8(3)
+                val rpm = b0 * 100
+                val speed = b1.takeIf { it <= 240 }
+                val ectC = b3.takeIf { it != 0xFF }?.let { if (it >= 40) it - 40 else it }
+                return LiveEngineData(
+                    rpm = rpm,
+                    ectCelsius = ectC,
+                    speedKmh = speed,
+                    milOn = b2 in 11..99,
+                    rawFrameHex = frame.toHexString(),
+                    protocolLabel = "Yamaha FI Classic Stream (5B)",
+                    timestamp = timestamp,
+                )
+            } else {
+                val b0 = f8(0)
+                val b1 = f8(1)
+                val b2 = f8(2)
+                val b3 = f8(3)
+                val b4 = f8(4)
+                val hasHeaderByte = b0 in setOf(0x01, 0x02, 0x55, 0x80, 0xAA)
+                val rpm: Int?
+                val tpsPct: Double?
+                val ectC: Int?
+                val batteryV: Double?
+                val milFlag: Boolean
+                if (hasHeaderByte) {
+                    rpm = ((b1 shl 8) or b2).takeIf { it <= 16500 }
+                    tpsPct = null
+                    milFlag = b3 in 11..99
+                    ectC = b4.takeIf { it != 0xFF }?.let { if (it >= 40) it - 40 else it }
+                    batteryV = null
+                } else {
+                    rpm = ((b0 shl 8) or b1).takeIf { it <= 16500 }
+                    tpsPct = b2.takeIf { it != 0xFF }?.let { (it * 100.0 / 255.0).coerceIn(0.0, 100.0) }
+                    ectC = b3.takeIf { it != 0xFF }?.let { if (it >= 40) it - 40 else it }
+                    batteryV = b4.takeIf { it in 50..185 }?.let { it * 0.1 }
+                    milFlag = false
+                }
+                return LiveEngineData(
+                    rpm = rpm,
+                    tpsPercent = tpsPct,
+                    ectCelsius = ectC,
+                    batteryVoltage = batteryV,
+                    milOn = milFlag,
+                    rawFrameHex = frame.toHexString(),
+                    protocolLabel = "Yamaha FI Classic Stream (6B)",
+                    timestamp = timestamp,
+                )
+            }
+        }
+
         // KWP2000 ReadDataByLocalIdentifier positive response has 0x61 after header [8x/Cx F1 12]
-        val svcIdx = frame.indexOfFirst { (it.toInt() and 0xFF) == 0x61 }
-        val isKwpPayload = svcIdx >= 2 && svcIdx + 2 < frame.size - 1
+        val isKwpHeader = ((firstHeader and 0x80) != 0) &&
+            ((frame.getOrNull(1)?.toInt()?.and(0xFF) == 0xF1) ||
+                (frame.getOrNull(2)?.toInt()?.and(0xFF) == 0xF1))
+        val svcIdx = if (isKwpHeader) {
+            (2..minOf(4, frame.size - 2)).firstOrNull { (frame[it].toInt() and 0xFF) == 0x61 } ?: -1
+        } else {
+            -1
+        }
+        val isKwpPayload = svcIdx in 2..4 && svcIdx + 2 < frame.size - 1
+        val b1 = frame[1].toInt() and 0xFF
+        val b2 = frame[2].toInt() and 0xFF
         val payloadStart = when {
             isKwpPayload -> svcIdx + 2
-            frame.size >= 9 &&
-                ((frame[1].toInt() and 0xFF) == frame.size - 3 || (frame[1].toInt() and 0xFF) == frame.size) &&
-                ((frame[2].toInt() and 0xFF) in setOf(0x00, 0x01, 0x10, 0x21, 0x61)) -> 3
-            firstHeader in setOf(0x02, 0x80, 0x01) && (frame[1].toInt() and 0xFF) in setOf(0x00, 0x01) -> 2
+            frame.size >= 8 && (b1 == frame.size - 3 || b1 == frame.size) &&
+                (b2 in setOf(0x00, 0x01, 0x10, 0x21, 0x61)) -> 3
+            frame.size >= 8 && firstHeader in setOf(0x02, 0x80, 0x01) &&
+                b1 in setOf(0x01, 0x02) && b2 == 0x00 -> 3
+            firstHeader in setOf(0x02, 0x80, 0x01) && b1 in setOf(0x00, 0x01) -> 2
             else -> 2
         }
         val payloadEnd = frame.size - 1
-        if (payloadEnd - payloadStart < 4) return null
+        if (payloadEnd - payloadStart < 3) return null
         val p = frame.copyOfRange(payloadStart, payloadEnd)
 
         fun u8(idx: Int): Int? = p.getOrNull(idx)?.let { it.toInt() and 0xFF }
@@ -346,18 +491,6 @@ object LiveDiagnosticProtocol {
         fun u16Valid(idx: Int): Int? = u16(idx)?.takeIf { it != 0xFFFF }
 
         // Standard Yamaha KWP2000 / FI Classic block mapping:
-        // [0..1] RPM (uint16)
-        // [2] TPS (0..255 or 0..125)
-        // [3] Engine/Coolant Temp (byte - 40 °C)
-        // [4] Intake Air Temp (byte - 40 °C)
-        // [5] Intake Air Pressure MAP (kPa)
-        // [6] Battery Voltage (byte * 0.1 V)
-        // [7] O2 Voltage (byte * 0.005 V)
-        // [8..9] Injector Duration (uint16 * 0.004 ms)
-        // [10] Ignition Advance (byte * 0.5 - 64.0 deg)
-        // [11] ISC Step
-        // [12] Vehicle Speed (km/h)
-        // [13] Switch Flags (bit0: MIL, bit1: SideStand, bit2: LeanAngle)
         val rpm = u16Valid(0)
         val tpsRaw = u8Valid(2)
         val tpsPct = tpsRaw?.let { (it * 100.0 / 255.0).coerceIn(0.0, 100.0) }

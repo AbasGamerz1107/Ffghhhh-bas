@@ -182,7 +182,7 @@ class FtdiUsbDriver(private val usbManager: UsbManager) {
     }
 
     /**
-     * Generates the Honda K-Line Fast Init wake-up pulse:
+     * Generates the Honda/Yamaha K-Line Fast Init wake-up pulse:
      * Pull K-Line LOW for [lowMs] (default 70ms), then release HIGH for [highMs] (default 120ms).
      */
     suspend fun sendKlineWakeupPulse(lowMs: Long = 70L, highMs: Long = 120L) {
@@ -192,6 +192,28 @@ class FtdiUsbDriver(private val usbManager: UsbManager) {
         setBreak(false)
         delay(highMs)
         purgeBuffers()
+    }
+
+    /**
+     * Generates ISO 9141-2 / KWP2000 5-baud Slow Init (200ms per bit, LSB first)
+     * for older Yamaha / ISO K-Line ECUs (default address 0x33).
+     */
+    suspend fun sendSlowInitByte(address: Int = 0x33) {
+        purgeBuffers()
+        setBreak(false)
+        delay(300L) // W0 idle HIGH
+        // Start bit (LOW)
+        setBreak(true)
+        delay(200L)
+        for (bit in 0 until 8) {
+            val isOne = ((address ushr bit) and 0x01) == 1
+            setBreak(!isOne)
+            delay(200L)
+        }
+        // Stop bit (HIGH)
+        setBreak(false)
+        purgeBuffers()
+        delay(200L)
     }
 
     @Throws(IOException::class)
@@ -219,9 +241,10 @@ class FtdiUsbDriver(private val usbManager: UsbManager) {
 
     /**
      * Reads available serial bytes from FTDI Bulk IN endpoint, stripping 2-byte modem status headers.
+     * Exits promptly once bytes have arrived and the bus stays silent for [interByteSilenceMs].
      */
     @Throws(IOException::class)
-    fun read(timeoutMs: Int = 250, maxBytes: Int = 512): ByteArray {
+    fun read(timeoutMs: Int = 250, maxBytes: Int = 512, interByteSilenceMs: Long = 48L): ByteArray {
         val conn = connection ?: throw IOException("Koneksi FTDI belum terbuka")
         val ep = readEndpoint ?: throw IOException("Read endpoint tidak tersedia")
         val packetSize = ep.maxPacketSize.coerceAtLeast(64)
@@ -229,22 +252,25 @@ class FtdiUsbDriver(private val usbManager: UsbManager) {
         val output = ArrayList<Byte>(maxBytes)
 
         val deadline = System.currentTimeMillis() + timeoutMs
+        var lastByteAt = 0L
         while (output.size < maxBytes) {
-            val remaining = (deadline - System.currentTimeMillis()).toInt().coerceAtLeast(10)
-            val len = conn.bulkTransfer(ep, rawBuffer, rawBuffer.size, remaining)
+            val now = System.currentTimeMillis()
+            if (now >= deadline) break
+            val remaining = (deadline - now).toInt().coerceAtLeast(10)
+            val transferTimeout = if (output.isNotEmpty()) minOf(remaining, 25) else minOf(remaining, 60)
+            val len = conn.bulkTransfer(ep, rawBuffer, rawBuffer.size, transferTimeout)
             if (len > FTDI_HEADER_SIZE) {
                 for (i in FTDI_HEADER_SIZE until len) {
                     output.add(rawBuffer[i])
                 }
-                if (len < packetSize) {
-                    // Short packet received; check briefly if more bytes follow, else return
-                    if (System.currentTimeMillis() >= deadline) break
-                }
+                lastByteAt = System.currentTimeMillis()
             } else if (len < 0) {
                 break
             } else {
-                // Only 2-byte FTDI status header (no serial payload yet)
-                if (System.currentTimeMillis() >= deadline) break
+                // Only 2-byte FTDI status header (no serial payload in this USB frame)
+                if (output.isNotEmpty() && (System.currentTimeMillis() - lastByteAt) >= interByteSilenceMs) {
+                    break
+                }
             }
         }
         return output.toByteArray()
