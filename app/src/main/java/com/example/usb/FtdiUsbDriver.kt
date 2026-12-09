@@ -244,7 +244,7 @@ class FtdiUsbDriver(private val usbManager: UsbManager) {
      * Exits promptly once bytes have arrived and the bus stays silent for [interByteSilenceMs].
      */
     @Throws(IOException::class)
-    fun read(timeoutMs: Int = 250, maxBytes: Int = 512, interByteSilenceMs: Long = 48L): ByteArray {
+    fun read(timeoutMs: Int = 250, maxBytes: Int = 512, interByteSilenceMs: Long = 95L): ByteArray {
         val conn = connection ?: throw IOException("Koneksi FTDI belum terbuka")
         val ep = readEndpoint ?: throw IOException("Read endpoint tidak tersedia")
         val packetSize = ep.maxPacketSize.coerceAtLeast(64)
@@ -257,7 +257,7 @@ class FtdiUsbDriver(private val usbManager: UsbManager) {
             val now = System.currentTimeMillis()
             if (now >= deadline) break
             val remaining = (deadline - now).toInt().coerceAtLeast(10)
-            val transferTimeout = if (output.isNotEmpty()) minOf(remaining, 25) else minOf(remaining, 60)
+            val transferTimeout = if (output.isNotEmpty()) minOf(remaining, 20) else minOf(remaining, 60)
             val len = conn.bulkTransfer(ep, rawBuffer, rawBuffer.size, transferTimeout)
             if (len > FTDI_HEADER_SIZE) {
                 for (i in FTDI_HEADER_SIZE until len) {

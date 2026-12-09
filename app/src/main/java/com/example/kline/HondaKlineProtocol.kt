@@ -77,10 +77,16 @@ object HondaKlineProtocol {
             startOffset++
         }
 
-        // First try exact match at index 0, then after leading glitch bytes
-        val candidateOffsets = if (startOffset == 0) intArrayOf(0) else intArrayOf(0, startOffset)
+        // Build candidate offsets: 0, first non-00/FF byte, and small leading noise offsets for multi-byte TX
+        val maxSearchOffset = if (txFrame.size >= 3) minOf(6, rxRaw.size - txFrame.size) else minOf(startOffset, rxRaw.size - txFrame.size)
+        val candidateOffsets = LinkedHashSet<Int>()
+        candidateOffsets.add(0)
+        if (startOffset in 1..maxSearchOffset) candidateOffsets.add(startOffset)
+        if (txFrame.size >= 3) {
+            for (o in 1..maxSearchOffset) candidateOffsets.add(o)
+        }
         for (offset in candidateOffsets) {
-            if (rxRaw.size - offset >= txFrame.size) {
+            if (offset >= 0 && rxRaw.size - offset >= txFrame.size) {
                 var matches = true
                 for (i in txFrame.indices) {
                     if (rxRaw[offset + i] != txFrame[i]) {

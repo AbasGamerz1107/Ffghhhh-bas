@@ -394,4 +394,105 @@ class LiveDiagnosticProtocolTest {
         assertTrue(!LiveDiagnosticProtocol.isYamahaTxCommandFrame(genuineResp))
         assertNotNull(LiveDiagnosticProtocol.decodeYamahaLiveFrame(genuineResp, "12:07:01"))
     }
+
+    @Test
+    fun `decodeYamahaLiveFrame rejects idle ACK and corrupt misaligned slices while decoding all Classic sensors accurately`() {
+        // 1) Classic idle ACK 00 00 00 01 01 must NOT be treated as RPM=0 live telemetry
+        val idleAck = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x01)
+        assertTrue(LiveDiagnosticProtocol.isYamahaIdleAck(idleAck))
+        assertEquals(null, LiveDiagnosticProtocol.extractYamahaValidSubframe(idleAck))
+        assertEquals(null, LiveDiagnosticProtocol.decodeYamahaLiveFrame(idleAck, "12:08:00"))
+
+        // 2) Corrupt 16-byte buffer with valid XOR checksum but impossible IAT=215C / Batt=2.0V / Inj=98ms must be rejected
+        val corruptBody = byteArrayOf(
+            0x02, 0x01,
+            0x2A, 0x00,          // bogus RPM
+            50,                  // TPS
+            120,                 // ECT = 80C
+            0xFF.toByte(),       // IAT skipped
+            20,                  // MAP = 20
+            20,                  // Battery = 2.0V (impossible!)
+            0xFF.toByte(),       // O2 = FF (AFR would vanish!)
+            0x60, 0x00,          // Inj = 98.30ms (impossible!)
+            10,                  // Ign = -59.0 deg (impossible!)
+            20,
+            90,                  // bogus Speed = 90 km/h
+        )
+        var corruptXor = 0
+        for (b in corruptBody) corruptXor = corruptXor xor (b.toInt() and 0xFF)
+        assertEquals(null, LiveDiagnosticProtocol.decodeYamahaLiveFrame(corruptBody + corruptXor.toByte(), "12:08:01"))
+
+        // 3) Genuine Classic FI full frame with 0.25 rpm/bit (20000 -> 5000 RPM) and all 9 sensors valid
+        val classicFull = byteArrayOf(
+            0x02, 18, 0x00,
+            0x4E, 0x20,          // RPM = 20000 * 0.25 = 5000 RPM
+            128.toByte(),        // TPS = 50.2%
+            124,                 // ECT = 84C
+            74,                  // IAT = 34C
+            88,                  // MAP = 88 kPa
+            142.toByte(),        // Batt = 14.2 V
+            90,                  // O2 = 0.45 V -> AFR = 14.7
+            0x03, 0xE8.toByte(), // Inj = 1000 * 0.004 = 4.00 ms
+            172.toByte(),        // Ign = 172 * 0.5 - 64 = 22.0 deg
+            35,                  // ISC = 35
+            62,                  // VSS = 62 km/h
+            0x00,                // Flags
+            128.toByte(),        // STFT = 1.00
+        )
+        val decodedFull = LiveDiagnosticProtocol.decodeYamahaLiveFrame(
+            classicFull + LiveDiagnosticProtocol.computeKwpChecksum(classicFull),
+            "12:08:02",
+        )
+        assertNotNull(decodedFull)
+        assertEquals(5000, decodedFull!!.rpm)
+        assertEquals(14.7, decodedFull.afrRatio!!, 0.1)
+        assertEquals(14.2, decodedFull.batteryVoltage!!, 0.05)
+        assertEquals(84, decodedFull.ectCelsius)
+        assertEquals(34, decodedFull.iatCelsius)
+        assertEquals(88, decodedFull.mapKpa)
+        assertEquals(4.00, decodedFull.injectorMs!!, 0.05)
+        assertEquals(22.0, decodedFull.ignitionAdvanceDeg!!, 0.1)
+        assertEquals(62, decodedFull.speedKmh)
+
+        // 4) Keihin AD-pair Classic response [02, 24, 71, 10, ...] also decodes all 9 sensors accurately
+        val keihinBody = byteArrayOf(
+            0x02, 24, 0x71, 0x10,
+            0x05, 0xDC.toByte(), // RPM = 1500
+            0x1E, 0x00,          // TPS
+            0x40, 125.toByte(),  // ECT = 85C
+            0x50, 72,            // IAT = 32C
+            0x30, 96,            // MAP = 96 kPa
+            100,                 // Atm
+            138.toByte(),        // Batt = 13.8V
+            12,                  // VSS = 12 km/h
+            0x02, 0x8A.toByte(), // Inj = 2.60ms
+            152.toByte(),        // Ign = 12.0 deg
+            40,                  // ISC
+            23,                  // O2 ~ 0.45V
+            0x00,                // Flags
+        )
+        val keihinFrame = keihinBody + HondaKlineProtocol.computeChecksum(keihinBody)
+        val decodedKeihin = LiveDiagnosticProtocol.decodeYamahaLiveFrame(keihinFrame, "12:08:03")
+        assertNotNull(decodedKeihin)
+        assertEquals(1500, decodedKeihin!!.rpm)
+        assertNotNull(decodedKeihin.afrRatio)
+        assertEquals(13.8, decodedKeihin.batteryVoltage!!, 0.05)
+        assertEquals(85, decodedKeihin.ectCelsius)
+        assertEquals(32, decodedKeihin.iatCelsius)
+        assertEquals(96, decodedKeihin.mapKpa)
+        assertEquals(2.60, decodedKeihin.injectorMs!!, 0.05)
+        assertEquals(12.0, decodedKeihin.ignitionAdvanceDeg!!, 0.1)
+        assertEquals(12, decodedKeihin.speedKmh)
+
+        // 5) stripTxEcho handles leading baud glitch before TX echo followed by genuine KWP reply
+        val tx = LiveDiagnosticProtocol.YAMAHA_KWP_READ_DATA_01
+        val genuineReply = byteArrayOf(
+            0x8F.toByte(), 0xF1.toByte(), 0x12, 0x61, 0x01,
+            0x05, 0x78, 51, 120, 70, 95, 128.toByte(), 100,
+            0x02, 0x58, 150.toByte(), 32, 0, 0x00,
+        ).let { it + LiveDiagnosticProtocol.computeKwpChecksum(it) }
+        val noisyRx = byteArrayOf(0xFE.toByte(), 0x00) + tx + byteArrayOf(0x00) + genuineReply
+        val stripped = HondaKlineProtocol.stripTxEcho(tx, noisyRx)
+        assertTrue(stripped.contentEquals(genuineReply))
+    }
 }

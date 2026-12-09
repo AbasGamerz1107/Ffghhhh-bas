@@ -286,29 +286,25 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
 
                     // 3) Probe Classic & KWP init/poll candidates; require checksum-valid non-TX ECU response
                     for (cmd in LiveDiagnosticProtocol.YAMAHA_CLASSIC_INIT_CANDIDATES) {
-                        val (cleanRx, rawRx) = transceiveWithRaw(cmd, settings, "Yamaha Classic Init ($baud)")
-                        val candidateRx = if (cleanRx.isNotEmpty()) {
-                            cleanRx
-                        } else if (cmd.size == 1 && rawRx.size >= 5) {
-                            rawRx
-                        } else {
-                            byteArrayOf()
-                        }
-                        if (candidateRx.isEmpty()) {
+                        val (cleanRx, _) = transceiveWithRaw(cmd, settings, "Yamaha Classic Init ($baud)")
+                        if (cleanRx.isEmpty()) {
                             delay(10L)
                             continue
                         }
-                        val decoded = LiveDiagnosticProtocol.decodeYamahaLiveFrame(candidateRx, initTs)
+                        val decoded = LiveDiagnosticProtocol.decodeYamahaLiveFrame(cleanRx, initTs)
                         if (decoded != null) {
                             activeYamahaBaudRate = baud
-                            cachedYamahaLiveCmd = cmd
+                            if (decoded.batteryVoltage != null && (decoded.injectorMs != null || decoded.afrRatio != null || decoded.mapKpa != null)) {
+                                cachedYamahaLiveCmd = cmd
+                            }
                             appendLog(LogDirection.SUCCESS, "ECU Yamaha FI Classic merespon live ($baud bps): ${decoded.rawFrameHex}")
                             return proto
                         }
-                        val validSub = LiveDiagnosticProtocol.extractYamahaValidSubframe(candidateRx, minSize = 5)
-                        if (validSub != null) {
+                        val validSub = LiveDiagnosticProtocol.extractYamahaValidSubframe(cleanRx, minSize = 5)
+                        if (validSub != null || LiveDiagnosticProtocol.isYamahaIdleAck(cleanRx)) {
                             activeYamahaBaudRate = baud
-                            appendLog(LogDirection.SUCCESS, "ECU Yamaha FI Classic terhubung ($baud bps): ${validSub.toHexString()}")
+                            val logHex = validSub?.toHexString() ?: cleanRx.toHexString()
+                            appendLog(LogDirection.SUCCESS, "ECU Yamaha FI Classic terhubung ($baud bps): $logHex")
                             return proto
                         }
                         delay(10L)
@@ -930,33 +926,45 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
         ts: String,
     ): Pair<LiveEngineData?, ByteArray?> {
         ftdiDriver.setBaudRate(baud)
-        val candidates = cachedYamahaLiveCmd?.let { cached ->
+        val cachedCmd = cachedYamahaLiveCmd
+        val candidates = cachedCmd?.let { cached ->
             listOf(cached) + LiveDiagnosticProtocol.YAMAHA_CLASSIC_POLL_CANDIDATES.filterNot { it.contentEquals(cached) }
         } ?: LiveDiagnosticProtocol.YAMAHA_CLASSIC_POLL_CANDIDATES
 
         var lastMeaningfulRx: ByteArray? = null
+        var bestPartial: Pair<LiveEngineData, ByteArray>? = null
         for (cmd in candidates) {
-            val (cleanRx, rawRx) = transceiveWithRaw(cmd, settings, "Yamaha Classic Live ($baud)")
-            if (cleanRx.isNotEmpty()) lastMeaningfulRx = cleanRx
-            val candidateRx = if (cleanRx.isNotEmpty()) {
-                cleanRx
-            } else if (cmd.size == 1 && rawRx.size >= 5) {
-                rawRx
-            } else {
-                byteArrayOf()
-            }
-            if (candidateRx.isNotEmpty()) {
-                val decoded = LiveDiagnosticProtocol.decodeYamahaLiveFrame(candidateRx, ts)
+            val (cleanRx, _) = transceiveWithRaw(cmd, settings, "Yamaha Classic Live ($baud)")
+            if (cleanRx.isNotEmpty()) {
+                lastMeaningfulRx = cleanRx
+                val decoded = LiveDiagnosticProtocol.decodeYamahaLiveFrame(cleanRx, ts)
                 if (decoded != null) {
-                    cachedYamahaLiveCmd = cmd
-                    return decoded to null
+                    val isFullFrame = decoded.afrRatio != null ||
+                        decoded.injectorMs != null ||
+                        (decoded.batteryVoltage != null && decoded.mapKpa != null)
+                    if (isFullFrame || cachedCmd != null) {
+                        cachedYamahaLiveCmd = cmd
+                        return decoded to null
+                    }
+                    if (bestPartial == null) {
+                        bestPartial = decoded to cmd
+                    }
                 }
             }
             delay(10L)
         }
 
+        if (bestPartial != null) {
+            cachedYamahaLiveCmd = bestPartial.second
+            return bestPartial.first to null
+        }
+
         // Fallback: read passive broadcast stream if ECU streams continuously without poll ACK
-        val passiveRx = ftdiDriver.read(timeoutMs = settings.responseTimeoutMs, maxBytes = 256)
+        val passiveRx = ftdiDriver.read(
+            timeoutMs = settings.responseTimeoutMs.coerceAtLeast(320),
+            maxBytes = 256,
+            interByteSilenceMs = 95L,
+        )
         if (passiveRx.isNotEmpty()) {
             if (lastMeaningfulRx == null) lastMeaningfulRx = passiveRx
             val passiveDecoded = LiveDiagnosticProtocol.decodeYamahaLiveFrame(passiveRx, ts)
@@ -981,7 +989,11 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
         ftdiDriver.purgeBuffers()
         appendLog(LogDirection.TX, "[$label] -> ${txFrame.toHexString()}")
         ftdiDriver.write(txFrame, timeoutMs = 400)
-        val rawRx = ftdiDriver.read(timeoutMs = settings.responseTimeoutMs, maxBytes = 256)
+        val rawRx = ftdiDriver.read(
+            timeoutMs = settings.responseTimeoutMs.coerceAtLeast(320),
+            maxBytes = 256,
+            interByteSilenceMs = 95L,
+        )
         val cleanedRx = if (settings.echoCancelEnabled) {
             HondaKlineProtocol.stripTxEcho(txFrame, rawRx)
         } else {
