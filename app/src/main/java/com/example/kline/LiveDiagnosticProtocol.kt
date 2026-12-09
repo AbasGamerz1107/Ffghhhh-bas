@@ -210,15 +210,43 @@ object LiveDiagnosticProtocol {
     }
 
     /**
+     * Returns true when [frame] matches a known Yamaha TX request command or ISO 14230 request packet
+     * (tester 0xF0..0xFF as source byte[2] or request SID), preventing K-Line TX echo false positives.
+     */
+    fun isYamahaTxCommandFrame(frame: ByteArray): Boolean {
+        val clean = trimLeadingGlitch(frame)
+        if (clean.isEmpty()) return true
+        val knownTx = YAMAHA_KWP_START_CANDIDATES +
+            YAMAHA_KWP_POLL_CANDIDATES +
+            YAMAHA_CLASSIC_INIT_CANDIDATES +
+            YAMAHA_CLASSIC_POLL_CANDIDATES +
+            YAMAHA_CLASSIC_DTC_CANDIDATES +
+            YAMAHA_CLASSIC_CLEAR_DTC_CANDIDATES
+        if (knownTx.any { it.contentEquals(clean) || it.contentEquals(frame) }) return true
+
+        val b0 = clean[0].toInt() and 0xFF
+        if ((b0 and 0x80) != 0 && clean.size >= 5) {
+            val tgt = clean[1].toInt() and 0xFF
+            val src = clean[2].toInt() and 0xFF
+            val sidIdx = if (b0 == 0x80 || b0 == 0xC0) 4 else 3
+            val sid = clean.getOrNull(sidIdx)?.toInt()?.and(0xFF)
+            if (src in 0xF0..0xFF && tgt !in 0xF0..0xFF) return true
+            if (sid in setOf(0x10, 0x14, 0x18, 0x21, 0x22, 0x3E, 0x81, 0x82)) return true
+        }
+        return false
+    }
+
+    /**
      * Extracts a checksum-validated Yamaha KWP2000 or Classic FI frame from a raw RX buffer.
      */
     fun extractYamahaValidSubframe(rxRaw: ByteArray, minSize: Int = 5): ByteArray? {
         if (rxRaw.size < minSize) return null
         val trimmed = trimLeadingGlitch(rxRaw)
+        if (isYamahaTxCommandFrame(trimmed)) return null
         if (trimmed.size >= minSize && verifyAnyChecksum(trimmed) && hasRealPayloadData(trimmed)) {
             return trimmed
         }
-        if (verifyAnyChecksum(rxRaw) && hasRealPayloadData(rxRaw)) {
+        if (verifyAnyChecksum(rxRaw) && hasRealPayloadData(rxRaw) && !isYamahaTxCommandFrame(rxRaw)) {
             return rxRaw
         }
         // Scan for embedded valid KWP2000 or Classic length-framed packets
@@ -230,7 +258,7 @@ object LiveDiagnosticProtocol {
                 val totalLen = 3 + dataLen + 1
                 if (totalLen >= minSize && i + totalLen <= rxRaw.size) {
                     val slice = rxRaw.copyOfRange(i, i + totalLen)
-                    if (verifyKwpChecksum(slice)) return slice
+                    if (verifyKwpChecksum(slice) && !isYamahaTxCommandFrame(slice)) return slice
                 }
             }
             // 2) KWP2000 4-byte header (0x80/0xC0 + target + src + len)
@@ -239,7 +267,7 @@ object LiveDiagnosticProtocol {
                 val totalLen = 4 + dataLen + 1
                 if (totalLen >= minSize && dataLen in 1..64 && i + totalLen <= rxRaw.size) {
                     val slice = rxRaw.copyOfRange(i, i + totalLen)
-                    if (verifyKwpChecksum(slice)) return slice
+                    if (verifyKwpChecksum(slice) && !isYamahaTxCommandFrame(slice)) return slice
                 }
             }
             // 3) Classic header [0x02 / 0x80 / 0x01 / 0x55 / 0xAA] + len
@@ -256,7 +284,12 @@ object LiveDiagnosticProtocol {
                         } else {
                             false
                         }
-                        if ((verifyAnyChecksum(slice) || sumExclFirst) && hasRealPayloadData(slice)) return slice
+                        if ((verifyAnyChecksum(slice) || sumExclFirst) &&
+                            hasRealPayloadData(slice) &&
+                            !isYamahaTxCommandFrame(slice)
+                        ) {
+                            return slice
+                        }
                     }
                 }
             }
@@ -273,7 +306,7 @@ object LiveDiagnosticProtocol {
                         val strictValid = verifyKwpChecksum(slice) ||
                             HondaKlineProtocol.verifyChecksum(slice) ||
                             verifyXorChecksum(slice)
-                        if (strictValid && hasRealPayloadData(slice)) {
+                        if (strictValid && hasRealPayloadData(slice) && !isYamahaTxCommandFrame(slice)) {
                             return slice
                         }
                     }
@@ -405,6 +438,7 @@ object LiveDiagnosticProtocol {
      */
     fun decodeYamahaLiveFrame(rxFrame: ByteArray, timestamp: String): LiveEngineData? {
         val frame = extractYamahaValidSubframe(rxFrame, minSize = 5) ?: return null
+        if (isYamahaTxCommandFrame(frame)) return null
 
         // Reject KWP2000 Negative Response (0x7F)
         val firstHeader = frame[0].toInt() and 0xFF

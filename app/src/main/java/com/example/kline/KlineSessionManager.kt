@@ -199,11 +199,14 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
         ftdiDriver.sendKlineWakeupPulse(lowMs = 25L, highMs = 25L)
 
         for (cmd in LiveDiagnosticProtocol.YAMAHA_KWP_START_CANDIDATES) {
-            val (cleanRx, rawRx) = transceiveWithRaw(cmd, settings, "Yamaha KWP Init")
-            val validRx = when {
-                cleanRx.isNotEmpty() && LiveDiagnosticProtocol.verifyAnyChecksum(cleanRx) -> cleanRx
-                rawRx.isNotEmpty() && LiveDiagnosticProtocol.extractYamahaValidSubframe(rawRx, minSize = 4) != null -> rawRx
-                else -> null
+            val (cleanRx, _) = transceiveWithRaw(cmd, settings, "Yamaha KWP Init")
+            val validRx = if (cleanRx.isNotEmpty() &&
+                !LiveDiagnosticProtocol.isYamahaTxCommandFrame(cleanRx) &&
+                LiveDiagnosticProtocol.verifyAnyChecksum(cleanRx)
+            ) {
+                cleanRx
+            } else {
+                null
             }
             if (validRx != null) {
                 activeYamahaBaudRate = 10400
@@ -242,7 +245,6 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
         }
 
         val initTs = timeFormat.format(Date())
-        var fallbackSoftBaud: Int? = null
         for (proto in order) {
             if (proto == DiagnosticProtocolType.YAMAHA_KWP2000_EURO5) {
                 if (tryYamahaKwpInit(settings)) return proto
@@ -282,36 +284,54 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
                         return proto
                     }
 
-                    // 3) Probe Classic & KWP init/poll candidates; require decodable or checksum-valid frames
+                    // 3) Probe Classic & KWP init/poll candidates; require checksum-valid non-TX ECU response
                     for (cmd in LiveDiagnosticProtocol.YAMAHA_CLASSIC_INIT_CANDIDATES) {
                         val (cleanRx, rawRx) = transceiveWithRaw(cmd, settings, "Yamaha Classic Init ($baud)")
-                        val decoded = LiveDiagnosticProtocol.decodeYamahaLiveFrame(cleanRx, initTs)
-                            ?: LiveDiagnosticProtocol.decodeYamahaLiveFrame(rawRx, initTs)
+                        val candidateRx = if (cleanRx.isNotEmpty()) {
+                            cleanRx
+                        } else if (cmd.size == 1 && rawRx.size >= 5) {
+                            rawRx
+                        } else {
+                            byteArrayOf()
+                        }
+                        if (candidateRx.isEmpty()) {
+                            delay(10L)
+                            continue
+                        }
+                        val decoded = LiveDiagnosticProtocol.decodeYamahaLiveFrame(candidateRx, initTs)
                         if (decoded != null) {
                             activeYamahaBaudRate = baud
                             cachedYamahaLiveCmd = cmd
                             appendLog(LogDirection.SUCCESS, "ECU Yamaha FI Classic merespon live ($baud bps): ${decoded.rawFrameHex}")
                             return proto
                         }
-                        val validSub = LiveDiagnosticProtocol.extractYamahaValidSubframe(cleanRx, minSize = 5)
-                            ?: LiveDiagnosticProtocol.extractYamahaValidSubframe(rawRx, minSize = 5)
+                        val validSub = LiveDiagnosticProtocol.extractYamahaValidSubframe(candidateRx, minSize = 5)
                         if (validSub != null) {
                             activeYamahaBaudRate = baud
                             appendLog(LogDirection.SUCCESS, "ECU Yamaha FI Classic terhubung ($baud bps): ${validSub.toHexString()}")
                             return proto
                         }
-                        if (hasMeaningfulKlineBytes(cleanRx) && fallbackSoftBaud == null) {
-                            fallbackSoftBaud = baud
+                        delay(10L)
+                    }
+
+                    // 4) Try ISO 14230 25ms/25ms Fast-Init at this Classic baud rate (some 16040 ECUs require 25ms pulse)
+                    ftdiDriver.sendKlineWakeupPulse(lowMs = 25L, highMs = 25L)
+                    for (cmd in LiveDiagnosticProtocol.YAMAHA_KWP_START_CANDIDATES) {
+                        val (cleanRx, _) = transceiveWithRaw(cmd, settings, "Yamaha 25ms Init ($baud)")
+                        val validSub = if (cleanRx.isNotEmpty() && !LiveDiagnosticProtocol.isYamahaTxCommandFrame(cleanRx)) {
+                            LiveDiagnosticProtocol.extractYamahaValidSubframe(cleanRx, minSize = 4)
+                        } else {
+                            null
+                        }
+                        if (validSub != null) {
+                            activeYamahaBaudRate = baud
+                            appendLog(LogDirection.SUCCESS, "ECU Yamaha FI Classic Fast-Init terhubung ($baud bps): ${validSub.toHexString()}")
+                            return proto
                         }
                         delay(10L)
                     }
                 }
             }
-        }
-        if (fallbackSoftBaud != null) {
-            activeYamahaBaudRate = fallbackSoftBaud
-            appendLog(LogDirection.INFO, "Respon non-standar Yamaha FI terdeteksi ($fallbackSoftBaud bps), lanjut probing live...")
-            return DiagnosticProtocolType.YAMAHA_CLASSIC_KLINE
         }
         return null
     }
@@ -431,10 +451,9 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
                     var decoded: LiveEngineData? = null
                     var lastRawRx: ByteArray? = null
                     for (cmd in kwpCandidates) {
-                        val (cleanRx, rawRx) = transceiveWithRaw(cmd, settings, "Yamaha KWP Live")
+                        val (cleanRx, _) = transceiveWithRaw(cmd, settings, "Yamaha KWP Live")
                         if (cleanRx.isNotEmpty()) lastRawRx = cleanRx
                         decoded = LiveDiagnosticProtocol.decodeYamahaLiveFrame(cleanRx, ts)
-                            ?: LiveDiagnosticProtocol.decodeYamahaLiveFrame(rawRx, ts)
                         if (decoded != null) {
                             cachedYamahaLiveCmd = cmd
                             break
@@ -471,9 +490,8 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
                     if (decoded == null && !hadCachedCmd && tryYamahaKwpInit(settings)) {
                         ftdiDriver.setBaudRate(10400)
                         for (cmd in LiveDiagnosticProtocol.YAMAHA_KWP_POLL_CANDIDATES) {
-                            val (cleanRx, rawRx) = transceiveWithRaw(cmd, settings, "Yamaha KWP Fallback")
+                            val (cleanRx, _) = transceiveWithRaw(cmd, settings, "Yamaha KWP Fallback")
                             val fallbackDecoded = LiveDiagnosticProtocol.decodeYamahaLiveFrame(cleanRx, ts)
-                                ?: LiveDiagnosticProtocol.decodeYamahaLiveFrame(rawRx, ts)
                             if (fallbackDecoded != null) {
                                 activeDiagProtocol = DiagnosticProtocolType.YAMAHA_KWP2000_EURO5
                                 activeYamahaBaudRate = 10400
@@ -920,11 +938,19 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
         for (cmd in candidates) {
             val (cleanRx, rawRx) = transceiveWithRaw(cmd, settings, "Yamaha Classic Live ($baud)")
             if (cleanRx.isNotEmpty()) lastMeaningfulRx = cleanRx
-            val decoded = LiveDiagnosticProtocol.decodeYamahaLiveFrame(cleanRx, ts)
-                ?: LiveDiagnosticProtocol.decodeYamahaLiveFrame(rawRx, ts)
-            if (decoded != null) {
-                cachedYamahaLiveCmd = cmd
-                return decoded to null
+            val candidateRx = if (cleanRx.isNotEmpty()) {
+                cleanRx
+            } else if (cmd.size == 1 && rawRx.size >= 5) {
+                rawRx
+            } else {
+                byteArrayOf()
+            }
+            if (candidateRx.isNotEmpty()) {
+                val decoded = LiveDiagnosticProtocol.decodeYamahaLiveFrame(candidateRx, ts)
+                if (decoded != null) {
+                    cachedYamahaLiveCmd = cmd
+                    return decoded to null
+                }
             }
             delay(10L)
         }

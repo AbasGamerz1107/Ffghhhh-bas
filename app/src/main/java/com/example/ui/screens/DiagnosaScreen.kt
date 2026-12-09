@@ -233,9 +233,6 @@ fun DiagnosaScreen(
             onSelect = { moto ->
                 onSelectMotorcycle(moto)
                 isLiveMenuOpen = true
-                if (uiState.usbState is UsbConnectionState.Connected) {
-                    onStartLiveScan()
-                }
             },
             onDismiss = { openMenuBrand = null },
         )

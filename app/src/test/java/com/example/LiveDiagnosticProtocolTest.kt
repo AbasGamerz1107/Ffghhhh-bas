@@ -367,4 +367,31 @@ class LiveDiagnosticProtocolTest {
         assertEquals("IDEAL (STOICH)", liveKwpScaled.afrCondition)
         assertEquals(3.60, liveKwpScaled.injectorMs!!, 0.05)
     }
+
+    @Test
+    fun `decodeYamahaLiveFrame rejects TX command echoes so ignition OFF never shows fake RPM`() {
+        val txEchoes = listOf(
+            LiveDiagnosticProtocol.YAMAHA_KWP_START_COMM,
+            LiveDiagnosticProtocol.YAMAHA_KWP_ALT_START,
+            LiveDiagnosticProtocol.YAMAHA_KWP_READ_DATA_01,
+            LiveDiagnosticProtocol.YAMAHA_CLASSIC_INIT,
+            LiveDiagnosticProtocol.YAMAHA_CLASSIC_POLL_LIVE,
+            byteArrayOf(0x00) + LiveDiagnosticProtocol.YAMAHA_KWP_START_COMM,
+        )
+        for (echo in txEchoes) {
+            assertEquals(null, LiveDiagnosticProtocol.extractYamahaValidSubframe(echo))
+            assertEquals(null, LiveDiagnosticProtocol.decodeYamahaLiveFrame(echo, "12:07:00"))
+        }
+
+        assertTrue(LiveDiagnosticProtocol.isYamahaTxCommandFrame(LiveDiagnosticProtocol.YAMAHA_KWP_START_COMM))
+        assertTrue(LiveDiagnosticProtocol.isYamahaTxCommandFrame(LiveDiagnosticProtocol.YAMAHA_KWP_READ_DATA_01))
+
+        val genuineResp = byteArrayOf(
+            0x8F.toByte(), 0xF1.toByte(), 0x12, 0x61, 0x01,
+            0x05, 0x78, 51, 120, 70, 95, 128.toByte(), 100,
+            0x02, 0x58, 150.toByte(), 32, 0, 0x00,
+        ).let { it + LiveDiagnosticProtocol.computeKwpChecksum(it) }
+        assertTrue(!LiveDiagnosticProtocol.isYamahaTxCommandFrame(genuineResp))
+        assertNotNull(LiveDiagnosticProtocol.decodeYamahaLiveFrame(genuineResp, "12:07:01"))
+    }
 }
