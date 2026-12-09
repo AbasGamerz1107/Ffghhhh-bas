@@ -107,6 +107,98 @@ class LiveDiagnosticProtocolTest {
     }
 
     @Test
+    fun `decodeHondaLiveFrame Table 0x17 and extended Table 0x10 read Battery and Injector accurately`() {
+        // Real Honda Table 0x17 response format:
+        // [02, 18, 71, 17, RPM(2), TPS_V, TPS_%, ECT_V, ECT_C, IAT_V, IAT_C, MAP_V, MAP_kPa, Batt(0x7C=12.4V), Inj(02 71=625->2.50ms), Ign(0x90=8.0deg), IACV, VSS, O2, Flags] + CS
+        val body17 = byteArrayOf(
+            0x02, 24, 0x71, 0x17,
+            0x05, 0xDC.toByte(), // RPM = 1500
+            0x1E, 0x00,          // TPS
+            0xFF.toByte(), 0x7D, // ECT = 85 C
+            0xFF.toByte(), 0xFF.toByte(), // IAT not equipped -> null
+            0xFF.toByte(), 0xFF.toByte(), // MAP not equipped -> null
+            0x7C,                // Battery = 124 -> 12.4 V
+            0x02, 0x71,          // Injector = 625 * 0.004 = 2.50 ms
+            0x90.toByte(),       // Ign = 144 * 0.5 - 64 = 8.0 deg
+            0x28,                // IACV = 40
+            0x00,                // VSS = 0
+            0x2D,                // O2
+            0x00,                // Flags
+            0x00,                // STFT
+        )
+        val frame17 = body17 + HondaKlineProtocol.computeChecksum(body17)
+        val live17 = LiveDiagnosticProtocol.decodeHondaLiveFrame(frame17, "12:00:01")
+        assertNotNull(live17)
+        assertEquals(1500, live17!!.rpm)
+        assertEquals(85, live17.ectCelsius)
+        assertEquals(null, live17.iatCelsius)
+        assertEquals(null, live17.mapKpa)
+        assertEquals(12.4, live17.batteryVoltage!!, 0.05)
+        assertEquals(2.50, live17.injectorMs!!, 0.05)
+        assertEquals(8.0, live17.ignitionAdvanceDeg!!, 0.1)
+
+        // Extended 20-byte Table 0x10 with 0xFF at p[10..11], Batt=12.6V at p[12], Inj=2.60ms at p[14..15]
+        val body10Ext = byteArrayOf(
+            0x02, 25, 0x71, 0x10,
+            0x06, 0x40,          // RPM = 1600
+            0x20, 0x04,          // TPS = 2.0%
+            0x40, 120,           // ECT = 80 C
+            0x50, 70,            // IAT = 30 C
+            0x30, 96,            // MAP = 96 kPa
+            0xFF.toByte(), 0xFF.toByte(), // p[10..11] = FF FF
+            0x7E,                // p[12] = 126 -> 12.6 V
+            0x00,                // p[13] = VSS = 0
+            0x02, 0x8A.toByte(), // p[14..15] = 650 -> 2.60 ms
+            0x92.toByte(),       // p[16] = Ign = 9.0 deg
+            0x22,                // p[17] = ISC
+            0x28,                // p[18] = O2
+            0x00,                // p[19] = Flags
+        )
+        val frame10Ext = body10Ext + HondaKlineProtocol.computeChecksum(body10Ext)
+        val live10Ext = LiveDiagnosticProtocol.decodeHondaLiveFrame(frame10Ext, "12:00:02")
+        assertNotNull(live10Ext)
+        assertEquals(12.6, live10Ext!!.batteryVoltage!!, 0.05)
+        assertEquals(2.60, live10Ext.injectorMs!!, 0.05)
+    }
+
+    @Test
+    fun `decodeYamahaLiveFrame and decodeYamahaDtcs support Yamaha FI Classic frames and XOR checksum`() {
+        // Yamaha FI Classic packet with leading 0x00 break glitch + header [02 01 ...] + 2's complement checksum
+        val bodyClassic = byteArrayOf(
+            0x02, 0x01,
+            0x05, 0xDC.toByte(), // RPM = 1500
+            51,                  // TPS ~20%
+            122,                 // ECT = 82 C
+            68,                  // IAT = 28 C
+            99,                  // MAP = 99 kPa
+            127,                 // Batt = 12.7 V
+            90,                  // O2 = 0.45 V
+            0x02, 0x58,          // Inj = 600 -> 2.40 ms
+            148.toByte(),        // Ign = 10.0 deg
+            30,                  // ISC = 30
+            0,                   // Speed = 0
+            0x00,                // Flags
+        )
+        val classicWithGlitch = byteArrayOf(0x00, 0xFF.toByte()) + bodyClassic + HondaKlineProtocol.computeChecksum(bodyClassic)
+        val liveClassic = LiveDiagnosticProtocol.decodeYamahaLiveFrame(classicWithGlitch, "12:02:00")
+        assertNotNull(liveClassic)
+        assertEquals(1500, liveClassic!!.rpm)
+        assertEquals(12.7, liveClassic.batteryVoltage!!, 0.05)
+        assertEquals(2.40, liveClassic.injectorMs!!, 0.05)
+        assertEquals(82, liveClassic.ectCelsius)
+
+        // Classic DTC frame using XOR checksum: [02 02 15 39 XOR]
+        val dtcBody = byteArrayOf(0x02, 0x02, 15, 39)
+        var xor = 0
+        for (b in dtcBody) xor = xor xor (b.toInt() and 0xFF)
+        val dtcFrame = dtcBody + xor.toByte()
+        val dtcs = LiveDiagnosticProtocol.decodeYamahaDtcs(dtcFrame)
+        assertEquals(2, dtcs.size)
+        assertEquals("Kode 15", dtcs[0].code)
+        assertEquals("Kode 39", dtcs[1].code)
+    }
+
+    @Test
     fun `calculateLiveAfr computes accurate stoich rich and lean AFR`() {
         val (idealAfr, idealCond) = LiveDiagnosticProtocol.calculateLiveAfr(0.45)
         assertEquals(14.7, idealAfr!!, 0.05)

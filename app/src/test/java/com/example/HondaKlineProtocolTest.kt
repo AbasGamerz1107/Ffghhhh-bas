@@ -28,6 +28,10 @@ class HondaKlineProtocolTest {
 
         val stripped = HondaKlineProtocol.stripTxEcho(tx, rawCombined)
         assertArrayEquals(rxResponse, stripped)
+
+        val noisyCombined = byteArrayOf(0x00, 0xFF.toByte()) + tx + byteArrayOf(0x00) + rxResponse
+        val strippedNoisy = HondaKlineProtocol.stripTxEcho(tx, noisyCombined)
+        assertArrayEquals(rxResponse, strippedNoisy)
     }
 
     @Test

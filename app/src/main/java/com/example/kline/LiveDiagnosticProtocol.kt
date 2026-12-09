@@ -53,6 +53,22 @@ object LiveDiagnosticProtocol {
         return (sum and 0xFF) == (fullFrame.last().toInt() and 0xFF)
     }
 
+    fun verifyXorChecksum(fullFrame: ByteArray): Boolean {
+        if (fullFrame.size < 4) return false
+        var xor = 0
+        for (i in 0 until fullFrame.size - 1) {
+            xor = xor xor (fullFrame[i].toInt() and 0xFF)
+        }
+        return (xor and 0xFF) == (fullFrame.last().toInt() and 0xFF)
+    }
+
+    fun verifyAnyChecksum(fullFrame: ByteArray): Boolean {
+        if (fullFrame.size < 4) return false
+        return verifyKwpChecksum(fullFrame) ||
+            HondaKlineProtocol.verifyChecksum(fullFrame) ||
+            verifyXorChecksum(fullFrame)
+    }
+
     // === Honda Live Data & DTC Frames ===
     val HONDA_READ_TABLE_10 = HondaKlineProtocol.buildFrame(0x72, 0x05, 0x71, 0x10)
     val HONDA_READ_TABLE_11 = HondaKlineProtocol.buildFrame(0x72, 0x05, 0x71, 0x11)
@@ -69,68 +85,205 @@ object LiveDiagnosticProtocol {
     val YAMAHA_KWP_READ_DTC = buildKwpFrame(0x84, 0x12, 0xF1, 0x18, 0x00, 0xFF, 0x00)
     val YAMAHA_KWP_CLEAR_DTC = buildKwpFrame(0x83, 0x12, 0xF1, 0x14, 0xFF, 0x00)
 
-    // Yamaha Classic 16040 bps single-wire diagnostic query frames
+    // Yamaha Classic 16040 / 15625 bps single-wire diagnostic query frames
     val YAMAHA_CLASSIC_INIT = byteArrayOf(0x80.toByte(), 0x01, 0x00, 0x81.toByte())
     val YAMAHA_CLASSIC_POLL_LIVE = byteArrayOf(0x02, 0x01, 0x00, 0x03)
     val YAMAHA_CLASSIC_READ_DTC = byteArrayOf(0x02, 0x02, 0x00, 0x04)
     val YAMAHA_CLASSIC_CLEAR_DTC = byteArrayOf(0x02, 0x03, 0x00, 0x05)
+
+    val YAMAHA_CLASSIC_INIT_CANDIDATES = listOf(
+        YAMAHA_CLASSIC_INIT,
+        YAMAHA_CLASSIC_POLL_LIVE,
+        byteArrayOf(0x01, 0x01, 0x00, 0x02),
+        YAMAHA_KWP_START_COMM,
+        YAMAHA_KWP_ALT_START,
+    )
+
+    val YAMAHA_CLASSIC_POLL_CANDIDATES = listOf(
+        YAMAHA_CLASSIC_POLL_LIVE,
+        YAMAHA_CLASSIC_INIT,
+        byteArrayOf(0x01, 0x01, 0x00, 0x02),
+        HondaKlineProtocol.buildFrame(0x80, 0x01, 0x00),
+        HondaKlineProtocol.buildFrame(0x02, 0x01, 0x00),
+        YAMAHA_KWP_READ_DATA_01,
+        YAMAHA_KWP_READ_DATA_02,
+    )
+
+    val YAMAHA_CLASSIC_DTC_CANDIDATES = listOf(
+        YAMAHA_CLASSIC_READ_DTC,
+        byteArrayOf(0x80.toByte(), 0x02, 0x00, 0x82.toByte()),
+        byteArrayOf(0x01, 0x02, 0x00, 0x03),
+        YAMAHA_KWP_READ_DTC,
+    )
+
+    val YAMAHA_CLASSIC_CLEAR_DTC_CANDIDATES = listOf(
+        YAMAHA_CLASSIC_CLEAR_DTC,
+        byteArrayOf(0x80.toByte(), 0x03, 0x00, 0x83.toByte()),
+        YAMAHA_KWP_CLEAR_DTC,
+    )
+
+    private fun trimLeadingGlitch(rxRaw: ByteArray): ByteArray {
+        var idx = 0
+        while (idx < rxRaw.size && idx < 4) {
+            val b = rxRaw[idx].toInt() and 0xFF
+            if (b != 0x00 && b != 0xFF) break
+            idx++
+        }
+        return if (idx in 1 until rxRaw.size) rxRaw.copyOfRange(idx, rxRaw.size) else rxRaw
+    }
+
+    /**
+     * Extracts a checksum-validated Honda diagnostic response frame, tolerating
+     * leading/trailing line noise.
+     */
+    fun extractHondaValidSubframe(rxRaw: ByteArray): ByteArray? {
+        if (rxRaw.size < 10) return null
+        val trimmed = trimLeadingGlitch(rxRaw)
+        if (trimmed.size >= 10 && HondaKlineProtocol.verifyChecksum(trimmed)) {
+            return trimmed
+        }
+        for (i in 0..(rxRaw.size - 10)) {
+            val hdr = rxRaw[i].toInt() and 0xFF
+            val len = rxRaw[i + 1].toInt() and 0xFF
+            val cmd = rxRaw[i + 2].toInt() and 0xFF
+            if (hdr == 0x02 && cmd == 0x71 && len in 10..(rxRaw.size - i)) {
+                val slice = rxRaw.copyOfRange(i, i + len)
+                if (HondaKlineProtocol.verifyChecksum(slice)) return slice
+            }
+        }
+        return null
+    }
+
+    /**
+     * Extracts a checksum-validated Yamaha KWP2000 or Classic FI frame from a raw RX buffer.
+     */
+    fun extractYamahaValidSubframe(rxRaw: ByteArray, minSize: Int = 6): ByteArray? {
+        if (rxRaw.size < minSize) return null
+        val trimmed = trimLeadingGlitch(rxRaw)
+        if (trimmed.size >= minSize && verifyAnyChecksum(trimmed)) {
+            return trimmed
+        }
+        if (verifyAnyChecksum(rxRaw)) {
+            return rxRaw
+        }
+        // Scan for embedded valid KWP2000 or Classic length-framed packets
+        for (i in 0..(rxRaw.size - minSize)) {
+            val b0 = rxRaw[i].toInt() and 0xFF
+            // 1) KWP2000 3-byte header + N payload + CS
+            if ((b0 in 0x81..0xBF || b0 in 0xC1..0xFF)) {
+                val dataLen = b0 and 0x3F
+                val totalLen = 3 + dataLen + 1
+                if (totalLen >= minSize && i + totalLen <= rxRaw.size) {
+                    val slice = rxRaw.copyOfRange(i, i + totalLen)
+                    if (verifyKwpChecksum(slice)) return slice
+                }
+            }
+            // 2) KWP2000 4-byte header (0x80/0xC0 + target + src + len)
+            if ((b0 == 0x80 || b0 == 0xC0) && i + 4 < rxRaw.size) {
+                val dataLen = rxRaw[i + 3].toInt() and 0xFF
+                val totalLen = 4 + dataLen + 1
+                if (totalLen >= minSize && dataLen in 1..64 && i + totalLen <= rxRaw.size) {
+                    val slice = rxRaw.copyOfRange(i, i + totalLen)
+                    if (verifyKwpChecksum(slice)) return slice
+                }
+            }
+            // 3) Classic header [0x02 / 0x80 / 0x01 / 0x55 / 0xAA] + len
+            if (b0 in setOf(0x02, 0x80, 0x01, 0x55, 0xAA) && i + 2 < rxRaw.size) {
+                val lenByte = rxRaw[i + 1].toInt() and 0xFF
+                val candidateSizes = listOf(lenByte, lenByte + 3, lenByte + 4)
+                for (sz in candidateSizes) {
+                    if (sz >= minSize && i + sz <= rxRaw.size) {
+                        val slice = rxRaw.copyOfRange(i, i + sz)
+                        if (verifyAnyChecksum(slice)) return slice
+                    }
+                }
+            }
+        }
+        return null
+    }
 
     /**
      * Decodes Honda PGM-FI Table 0x10 / 0x11 / 0x17 K-Line response into accurate sensor readings.
      * Frame structure: [02] [Len] [71] [Table] [Payload...] [Checksum]
      */
     fun decodeHondaLiveFrame(rxFrame: ByteArray, timestamp: String): LiveEngineData? {
-        if (rxFrame.size < 10 || !HondaKlineProtocol.verifyChecksum(rxFrame)) return null
-        // Payload typically starts at index 4 (after header, len, 0x71, tableId)
-        val payloadStart = if ((rxFrame[2].toInt() and 0xFF) == 0x71) 4 else 3
-        val payloadEnd = rxFrame.size - 1
+        val frame = extractHondaValidSubframe(rxFrame) ?: return null
+        if ((frame[2].toInt() and 0xFF) == 0x7F) return null
+
+        val tableId = frame[3].toInt() and 0xFF
+        val payloadStart = if ((frame[2].toInt() and 0xFF) == 0x71) 4 else 3
+        val payloadEnd = frame.size - 1
         if (payloadEnd - payloadStart < 6) return null
-        val p = rxFrame.copyOfRange(payloadStart, payloadEnd)
+        val p = frame.copyOfRange(payloadStart, payloadEnd)
 
         fun u8(idx: Int): Int? = p.getOrNull(idx)?.let { it.toInt() and 0xFF }
+        fun u8Valid(idx: Int): Int? = u8(idx)?.takeIf { it != 0xFF }
         fun u16(idx: Int): Int? {
             val hi = u8(idx) ?: return null
             val lo = u8(idx + 1) ?: return null
             return (hi shl 8) or lo
         }
+        fun u16Valid(idx: Int): Int? = u16(idx)?.takeIf { it != 0xFFFF }
 
-        // Standard Honda PGM-FI Table 0x10 / 0x11 byte layout:
-        // [0..1] RPM (uint16)
-        // [2] TPS Voltage (byte * 5.0 / 255.0)
-        // [3] TPS Angle % (byte * 0.5 or byte * 100 / 255)
-        // [4] ECT Voltage
-        // [5] ECT Temp (byte - 40 °C)
-        // [6] IAT Voltage
-        // [7] IAT Temp (byte - 40 °C)
-        // [8] MAP Voltage
-        // [9] MAP kPa (byte)
-        // [10] Reserved / Atmospheric
-        // [11] Battery Voltage (byte / 10.0)
-        // [12] VSS km/h (byte)
-        // [13..14] Injector Pulse Width (uint16 * 0.004 ms)
-        // [15] Ignition Advance (byte * 0.5 - 64.0 deg)
-        // [16] IACV / ISC
-        // [17] O2 Voltage (byte * 5.0 / 255.0)
-        // [18] Status Flags (bit0: MIL, bit1: SideStand, bit2: BankAngle)
-        val rpm = u16(0)
-        val tpsVolt = u8(2)?.let { (it * 5.0) / 255.0 }
-        val tpsPct = u8(3)?.let { raw ->
-            // Honda reports 0..200 (0.5%/bit) or 0..255 depending on table
+        val rpm = u16Valid(0)
+        val tpsVolt = u8Valid(2)?.let { (it * 5.0) / 256.0 }
+        val tpsPct = u8Valid(3)?.let { raw ->
             val scaled = if (raw <= 200) raw * 0.5 else (raw * 100.0) / 255.0
             scaled.coerceIn(0.0, 100.0)
         } ?: tpsVolt?.let { ((it - 0.45) / 4.05 * 100.0).coerceIn(0.0, 100.0) }
 
-        val ectC = u8(5)?.let { it - 40 }
-        val iatC = u8(7)?.let { it - 40 }
-        val mapKpa = u8(9)
-        val batteryV = u8(11)?.let { it / 10.0 }
-        val speed = u8(12)
-        val injMs = u16(13)?.let { it * 0.004 }
-        val ignDeg = u8(15)?.let { it * 0.5 - 64.0 }
-        val iscVal = u8(16)
-        val o2Volt = u8(17)?.let { (it * 5.0) / 255.0 }
-        val flags = u8(18)
-        val stftByte = u8(19)
+        val ectC = u8Valid(5)?.let { it - 40 }
+        val iatC = u8Valid(7)?.let { it - 40 }
+        val mapKpa = u8Valid(9)
+
+        // Distinguish real Honda Table layouts accurately:
+        // 1) Table 0x17: p[10] = Battery (x0.1V), p[11..12] = Injector (u16 * 0.004ms), p[13] = Ign, p[14] = IACV, p[15] = VSS, p[16] = O2, p[17] = Flags
+        // 2) Table 0x10/0x11 Extended (20+ payload bytes where p[10..11] = FF or p[11] out of batt range, p[12] in 5.0..18.5V):
+        //    p[12] = Battery, p[13] = VSS, p[14..15] = Injector, p[16] = Ign, p[17] = IACV, p[18] = O2, p[19] = Flags
+        // 3) Table 0x10/0x11 Compact (19 payload bytes, p[11] = Battery, p[12] = VSS, p[13..14] = Injector, ...)
+        val batteryV: Double?
+        val speed: Int?
+        val injMs: Double?
+        val ignDeg: Double?
+        val iscVal: Int?
+        val o2Volt: Double?
+        val flags: Int?
+        val stftByte: Int?
+
+        val raw10 = u8(10)
+        val raw11 = u8(11)
+        val raw12 = u8(12)
+
+        if (tableId == 0x17 && !(raw10 == 0xFF && raw12 in 50..185)) {
+            batteryV = raw10?.takeIf { it != 0xFF }?.let { it / 10.0 }
+            injMs = u16Valid(11)?.let { it * 0.004 }
+            ignDeg = u8Valid(13)?.let { it * 0.5 - 64.0 }
+            iscVal = u8Valid(14)
+            speed = u8Valid(15)
+            o2Volt = u8Valid(16)?.let { (it * 5.0) / 256.0 }
+            flags = u8(17)
+            stftByte = u8Valid(18)
+        } else if (p.size >= 20 && (raw10 == 0xFF || raw11 == 0xFF || raw11 !in 50..185) && raw12 in 50..185) {
+            batteryV = raw12?.let { it / 10.0 }
+            speed = u8Valid(13)
+            injMs = u16Valid(14)?.let { it * 0.004 }
+            ignDeg = u8Valid(16)?.let { it * 0.5 - 64.0 }
+            iscVal = u8Valid(17)
+            o2Volt = u8Valid(18)?.let { (it * 5.0) / 256.0 }
+            flags = u8(19)
+            stftByte = u8Valid(20)
+        } else {
+            batteryV = raw11?.takeIf { it != 0xFF }?.let { it / 10.0 }
+                ?: raw10?.takeIf { it in 50..185 }?.let { it / 10.0 }
+            speed = u8Valid(12)
+            injMs = u16Valid(13)?.let { it * 0.004 }
+            ignDeg = u8Valid(15)?.let { it * 0.5 - 64.0 }
+            iscVal = u8Valid(16)
+            o2Volt = u8Valid(17)?.let { (it * 5.0) / 256.0 }
+            flags = u8(18)
+            stftByte = u8Valid(19)
+        }
+
         val (afrRatio, afrCondition) = calculateLiveAfr(o2Volt, stftByte)
 
         return LiveEngineData(
@@ -148,41 +301,53 @@ object LiveDiagnosticProtocol {
             ignitionAdvanceDeg = ignDeg,
             iscValue = iscVal,
             speedKmh = speed,
-            milOn = flags?.let { (it and 0x01) != 0 },
-            sideStandDown = flags?.let { (it and 0x02) != 0 },
-            bankAngleTripped = flags?.let { (it and 0x04) != 0 },
-            rawFrameHex = rxFrame.toHexString(),
-            protocolLabel = "Honda PGM-FI K-Line",
+            milOn = flags?.takeIf { it != 0xFF }?.let { (it and 0x01) != 0 },
+            sideStandDown = flags?.takeIf { it != 0xFF }?.let { (it and 0x02) != 0 },
+            bankAngleTripped = flags?.takeIf { it != 0xFF }?.let { (it and 0x04) != 0 },
+            rawFrameHex = frame.toHexString(),
+            protocolLabel = "Honda PGM-FI Table 0x${tableId.toString(16).uppercase().padStart(2, '0')}",
             timestamp = timestamp,
         )
     }
 
     /**
-     * Decodes Yamaha KWP2000 (0x61 0x01 / 0x61 0x02) or Yamaha Classic FI response into LiveEngineData.
+     * Decodes Yamaha KWP2000 (0x61 0x01/0x02) or Yamaha Classic FI response into LiveEngineData.
      */
     fun decodeYamahaLiveFrame(rxFrame: ByteArray, timestamp: String): LiveEngineData? {
-        if (rxFrame.size < 8) return null
-        val isKwpValid = verifyKwpChecksum(rxFrame)
-        val isClassicValid = !isKwpValid && verifyKwpChecksum(rxFrame)
-        if (!isKwpValid && !isClassicValid) return null
+        val frame = extractYamahaValidSubframe(rxFrame, minSize = 7) ?: return null
 
-        // KWP2000 ReadDataByLocalIdentifier positive response has 0x61 after header [8x/Cx target src]
-        val svcIdx = rxFrame.indexOfFirst { (it.toInt() and 0xFF) == 0x61 }
-        val payloadStart = if (svcIdx >= 0 && svcIdx + 2 < rxFrame.size - 1) svcIdx + 2 else 2
-        val payloadEnd = rxFrame.size - 1
-        if (payloadEnd - payloadStart < 5) return null
-        val p = rxFrame.copyOfRange(payloadStart, payloadEnd)
+        // Reject KWP2000 Negative Response (0x7F)
+        val firstHeader = frame[0].toInt() and 0xFF
+        val kwpNackIdx = frame.indexOfFirst { (it.toInt() and 0xFF) == 0x7F }
+        if (kwpNackIdx in 1..4 && frame.size <= 8) return null
+
+        // KWP2000 ReadDataByLocalIdentifier positive response has 0x61 after header [8x/Cx F1 12]
+        val svcIdx = frame.indexOfFirst { (it.toInt() and 0xFF) == 0x61 }
+        val isKwpPayload = svcIdx >= 2 && svcIdx + 2 < frame.size - 1
+        val payloadStart = when {
+            isKwpPayload -> svcIdx + 2
+            frame.size >= 9 &&
+                ((frame[1].toInt() and 0xFF) == frame.size - 3 || (frame[1].toInt() and 0xFF) == frame.size) &&
+                ((frame[2].toInt() and 0xFF) in setOf(0x00, 0x01, 0x10, 0x21, 0x61)) -> 3
+            firstHeader in setOf(0x02, 0x80, 0x01) && (frame[1].toInt() and 0xFF) in setOf(0x00, 0x01) -> 2
+            else -> 2
+        }
+        val payloadEnd = frame.size - 1
+        if (payloadEnd - payloadStart < 4) return null
+        val p = frame.copyOfRange(payloadStart, payloadEnd)
 
         fun u8(idx: Int): Int? = p.getOrNull(idx)?.let { it.toInt() and 0xFF }
+        fun u8Valid(idx: Int): Int? = u8(idx)?.takeIf { it != 0xFF }
         fun u16(idx: Int): Int? {
             val hi = u8(idx) ?: return null
             val lo = u8(idx + 1) ?: return null
             return (hi shl 8) or lo
         }
+        fun u16Valid(idx: Int): Int? = u16(idx)?.takeIf { it != 0xFFFF }
 
-        // Standard Yamaha KWP2000 / FI diagnostic block mapping:
-        // [0..1] RPM (uint16 or uint8 * 50)
-        // [2] TPS (0..125 degrees or 0..255)
+        // Standard Yamaha KWP2000 / FI Classic block mapping:
+        // [0..1] RPM (uint16)
+        // [2] TPS (0..255 or 0..125)
         // [3] Engine/Coolant Temp (byte - 40 °C)
         // [4] Intake Air Temp (byte - 40 °C)
         // [5] Intake Air Pressure MAP (kPa)
@@ -193,21 +358,21 @@ object LiveDiagnosticProtocol {
         // [11] ISC Step
         // [12] Vehicle Speed (km/h)
         // [13] Switch Flags (bit0: MIL, bit1: SideStand, bit2: LeanAngle)
-        val rpm = u16(0)
-        val tpsRaw = u8(2)
+        val rpm = u16Valid(0)
+        val tpsRaw = u8Valid(2)
         val tpsPct = tpsRaw?.let { (it * 100.0 / 255.0).coerceIn(0.0, 100.0) }
         val tpsVolt = tpsRaw?.let { (it * 5.0) / 255.0 }
-        val ectC = u8(3)?.let { it - 40 }
-        val iatC = u8(4)?.let { it - 40 }
-        val mapKpa = u8(5)
-        val batteryV = u8(6)?.let { it * 0.1 }
-        val o2Volt = u8(7)?.let { it * 0.005 }
-        val injMs = u16(8)?.let { it * 0.004 }
-        val ignDeg = u8(10)?.let { it * 0.5 - 64.0 }
-        val iscVal = u8(11)
-        val speed = u8(12)
-        val flags = u8(13)
-        val stftByte = u8(14)
+        val ectC = u8Valid(3)?.let { it - 40 }
+        val iatC = u8Valid(4)?.let { it - 40 }
+        val mapKpa = u8Valid(5)
+        val batteryV = u8Valid(6)?.let { it * 0.1 }
+        val o2Volt = u8Valid(7)?.let { it * 0.005 }
+        val injMs = u16Valid(8)?.let { it * 0.004 }
+        val ignDeg = u8Valid(10)?.let { it * 0.5 - 64.0 }
+        val iscVal = u8Valid(11)
+        val speed = u8Valid(12)
+        val flags = u8Valid(13)
+        val stftByte = u8Valid(14)
         val (afrRatio, afrCondition) = calculateLiveAfr(o2Volt, stftByte)
 
         return LiveEngineData(
@@ -228,8 +393,8 @@ object LiveDiagnosticProtocol {
             milOn = flags?.let { (it and 0x01) != 0 },
             sideStandDown = flags?.let { (it and 0x02) != 0 },
             bankAngleTripped = flags?.let { (it and 0x04) != 0 },
-            rawFrameHex = rxFrame.toHexString(),
-            protocolLabel = "Yamaha FI K-Line",
+            rawFrameHex = frame.toHexString(),
+            protocolLabel = if (isKwpPayload) "Yamaha KWP2000 K-Line" else "Yamaha FI Classic K-Line",
             timestamp = timestamp,
         )
     }
@@ -239,8 +404,9 @@ object LiveDiagnosticProtocol {
      * Pairs of bytes [major, minor] inside payload represent Honda DTCs (e.g. 0x08 0x01 -> 8-1).
      */
     fun decodeHondaDtcs(rxFrame: ByteArray, isHistory: Boolean): List<DtcEntry> {
-        if (rxFrame.size < 5 || !HondaKlineProtocol.verifyChecksum(rxFrame)) return emptyList()
-        val payload = HondaKlineProtocol.extractPayloadFromResponse(rxFrame) ?: return emptyList()
+        val trimmed = trimLeadingGlitch(rxFrame)
+        if (trimmed.size < 5 || !HondaKlineProtocol.verifyChecksum(trimmed)) return emptyList()
+        val payload = HondaKlineProtocol.extractPayloadFromResponse(trimmed) ?: return emptyList()
         val result = mutableListOf<DtcEntry>()
         var i = 0
         while (i + 1 < payload.size) {
@@ -258,17 +424,20 @@ object LiveDiagnosticProtocol {
      * Parses Yamaha KWP2000 (0x58 count [dtcHi dtcLo status]...) or Classic FI DTC list.
      */
     fun decodeYamahaDtcs(rxFrame: ByteArray): List<DtcEntry> {
-        if (rxFrame.size < 5 || !verifyKwpChecksum(rxFrame)) return emptyList()
-        val svcIdx = rxFrame.indexOfFirst { (it.toInt() and 0xFF) == 0x58 }
+        val frame = extractYamahaValidSubframe(rxFrame, minSize = 5) ?: return emptyList()
+        val kwpNackIdx = frame.indexOfFirst { (it.toInt() and 0xFF) == 0x7F }
+        if (kwpNackIdx in 1..4 && frame.size <= 8) return emptyList()
+
+        val svcIdx = frame.indexOfFirst { (it.toInt() and 0xFF) == 0x58 }
         val result = mutableListOf<DtcEntry>()
-        if (svcIdx >= 0 && svcIdx + 1 < rxFrame.size - 1) {
-            val count = rxFrame[svcIdx + 1].toInt() and 0xFF
+        if (svcIdx >= 0 && svcIdx + 1 < frame.size - 1) {
+            val count = frame[svcIdx + 1].toInt() and 0xFF
             var idx = svcIdx + 2
             var parsed = 0
-            while (parsed < count && idx + 2 < rxFrame.size - 1) {
-                val hi = rxFrame[idx].toInt() and 0xFF
-                val lo = rxFrame[idx + 1].toInt() and 0xFF
-                val status = rxFrame[idx + 2].toInt() and 0xFF
+            while (parsed < count && idx + 2 < frame.size - 1) {
+                val hi = frame[idx].toInt() and 0xFF
+                val lo = frame[idx + 1].toInt() and 0xFF
+                val status = frame[idx + 2].toInt() and 0xFF
                 val codeVal = if (hi == 0) lo else ((hi and 0x3F) * 10 + (lo and 0x0F))
                 if (codeVal in 10..99) {
                     result.add(DtcCatalog.lookupYamahaDtc(codeVal, isHistory = (status and 0x80) == 0))
@@ -277,10 +446,17 @@ object LiveDiagnosticProtocol {
                 parsed++
             }
         } else {
-            // Classic single-byte Yamaha fault numbers inside payload
-            for (i in 2 until rxFrame.size - 1) {
-                val codeVal = rxFrame[i].toInt() and 0xFF
-                if (codeVal in 10..99) {
+            // Classic Yamaha fault numbers inside payload after [header, len/sub, ...]
+            val payloadStart = if (frame.size >= 6 &&
+                ((frame[1].toInt() and 0xFF) == frame.size - 3 || (frame[1].toInt() and 0xFF) == frame.size)
+            ) {
+                3
+            } else {
+                2
+            }
+            for (i in payloadStart until frame.size - 1) {
+                val codeVal = frame[i].toInt() and 0xFF
+                if (codeVal in 11..99) {
                     result.add(DtcCatalog.lookupYamahaDtc(codeVal, isHistory = false))
                 }
             }

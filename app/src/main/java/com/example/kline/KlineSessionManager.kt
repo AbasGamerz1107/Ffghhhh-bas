@@ -85,6 +85,9 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
     private var logSequence = 0L
     private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
     private var activeDiagProtocol: DiagnosticProtocolType? = null
+    private var activeYamahaBaudRate: Int? = null
+    private var cachedHondaLiveCmd: ByteArray? = null
+    private var cachedYamahaLiveCmd: ByteArray? = null
 
     fun clearLogs() {
         _logs.value = emptyList()
@@ -92,7 +95,13 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
 
     fun resetDiagnosticSession() {
         activeDiagProtocol = null
+        activeYamahaBaudRate = null
+        cachedHondaLiveCmd = null
+        cachedYamahaLiveCmd = null
     }
+
+    private fun hasMeaningfulKlineBytes(rx: ByteArray): Boolean =
+        rx.size >= 4 && rx.any { it != 0x00.toByte() && it != 0xFF.toByte() }
 
     fun appendLog(direction: LogDirection, message: String) {
         val entry = KlineLogEntry(
@@ -151,7 +160,7 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
     }
 
     /**
-     * Performs Yamaha K-Line Init (ISO 14230 25ms/25ms KWP2000 @ 10400 bps or Classic @ 16040 bps).
+     * Performs Yamaha K-Line Init (ISO 14230 25ms/25ms KWP2000 @ 10400 bps or Classic @ 16040/15625 bps).
      */
     private suspend fun initializeYamahaKlineBus(
         protocolType: DiagnosticProtocolType,
@@ -178,27 +187,55 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
                 ftdiDriver.sendKlineWakeupPulse(lowMs = 25L, highMs = 25L)
 
                 val rx1 = transceive(LiveDiagnosticProtocol.YAMAHA_KWP_START_COMM, settings, "Yamaha KWP Init")
-                if (rx1.isNotEmpty() && LiveDiagnosticProtocol.verifyKwpChecksum(rx1)) {
+                if (rx1.isNotEmpty() && LiveDiagnosticProtocol.verifyAnyChecksum(rx1)) {
+                    activeYamahaBaudRate = 10400
                     appendLog(LogDirection.SUCCESS, "ECU Yamaha KWP2000 terhubung: ${rx1.toHexString()}")
                     return proto
                 }
                 delay(40L)
                 val rx2 = transceive(LiveDiagnosticProtocol.YAMAHA_KWP_ALT_START, settings, "Yamaha KWP Alt")
-                if (rx2.isNotEmpty() && LiveDiagnosticProtocol.verifyKwpChecksum(rx2)) {
+                if (rx2.isNotEmpty() && LiveDiagnosticProtocol.verifyAnyChecksum(rx2)) {
+                    activeYamahaBaudRate = 10400
                     appendLog(LogDirection.SUCCESS, "ECU Yamaha Euro5 terhubung: ${rx2.toHexString()}")
                     return proto
                 }
             } else {
-                val baud = if (settings.baudRate in listOf(16040, 15625, 9600)) settings.baudRate else 16040
-                appendLog(LogDirection.INIT, "Yamaha Classic FI K-Line Init ($baud bps)")
-                ftdiDriver.setBaudRate(baud)
-                ftdiDriver.setDtrRts(settings.dtrRtsPowerEnabled)
-                ftdiDriver.sendKlineWakeupPulse(lowMs = 50L, highMs = 50L)
+                val preferredBaud = if (settings.baudRate in listOf(16040, 15625, 9600)) {
+                    settings.baudRate
+                } else {
+                    16040
+                }
+                val classicBauds = listOf(preferredBaud, 16040, 15625).distinct()
 
-                val rxClassic = transceive(LiveDiagnosticProtocol.YAMAHA_CLASSIC_INIT, settings, "Yamaha Classic Init")
-                if (rxClassic.isNotEmpty()) {
-                    appendLog(LogDirection.SUCCESS, "ECU Yamaha FI Classic merespon: ${rxClassic.toHexString()}")
-                    return proto
+                for (baud in classicBauds) {
+                    appendLog(LogDirection.INIT, "Yamaha Classic FI K-Line Init ($baud bps)")
+                    ftdiDriver.setBaudRate(baud)
+                    ftdiDriver.setDtrRts(settings.dtrRtsPowerEnabled)
+                    ftdiDriver.sendKlineWakeupPulse(lowMs = 50L, highMs = 50L)
+
+                    // Check if ECU enters passive/broadcast stream immediately after wake-up
+                    val passiveRx = ftdiDriver.read(timeoutMs = 90, maxBytes = 128)
+                    if (hasMeaningfulKlineBytes(passiveRx) &&
+                        LiveDiagnosticProtocol.extractYamahaValidSubframe(passiveRx, minSize = 5) != null
+                    ) {
+                        activeYamahaBaudRate = baud
+                        appendLog(LogDirection.SUCCESS, "Stream Yamaha FI Classic terdeteksi ($baud bps): ${passiveRx.toHexString()}")
+                        return proto
+                    }
+
+                    for (cmd in LiveDiagnosticProtocol.YAMAHA_CLASSIC_INIT_CANDIDATES) {
+                        val rxClassic = transceive(cmd, settings, "Yamaha Classic Init ($baud)")
+                        val validSub = LiveDiagnosticProtocol.extractYamahaValidSubframe(rxClassic, minSize = 5)
+                        if (validSub != null || hasMeaningfulKlineBytes(rxClassic)) {
+                            activeYamahaBaudRate = baud
+                            if (LiveDiagnosticProtocol.decodeYamahaLiveFrame(rxClassic, timeFormat.format(Date())) != null) {
+                                cachedYamahaLiveCmd = cmd
+                            }
+                            appendLog(LogDirection.SUCCESS, "ECU Yamaha FI Classic merespon ($baud bps): ${rxClassic.toHexString()}")
+                            return proto
+                        }
+                        delay(20L)
+                    }
                 }
             }
         }
@@ -217,7 +254,7 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
                 IOException("FTDI OTG belum terhubung. Hubungkan kabel USB OTG FTDI terlebih dahulu."),
             )
         }
-        activeDiagProtocol = null
+        resetDiagnosticSession()
         return@withContext try {
             val proto = when (model.brand) {
                 VehicleBrand.HONDA -> {
@@ -241,7 +278,7 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
                 )
             }
         } catch (e: IOException) {
-            activeDiagProtocol = null
+            resetDiagnosticSession()
             Result.failure(IOException("Gagal Init ECU via FTDI: ${e.message}", e))
         }
     }
@@ -284,27 +321,35 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
             val ts = timeFormat.format(Date())
             return@withContext when (activeDiagProtocol) {
                 DiagnosticProtocolType.HONDA_PGM_FI_KLINE -> {
-                    val frames = listOf(
+                    val baseFrames = listOf(
+                        LiveDiagnosticProtocol.HONDA_READ_TABLE_17,
                         LiveDiagnosticProtocol.HONDA_READ_TABLE_10,
                         LiveDiagnosticProtocol.HONDA_READ_TABLE_11,
-                        LiveDiagnosticProtocol.HONDA_READ_TABLE_17,
                     )
+                    val orderedFrames = cachedHondaLiveCmd?.let { cached ->
+                        listOf(cached) + baseFrames.filterNot { it.contentEquals(cached) }
+                    } ?: baseFrames
+
                     var decoded: LiveEngineData? = null
-                    for (cmd in frames) {
+                    for (cmd in orderedFrames) {
                         val rx = transceive(cmd, settings, "Honda Live")
                         decoded = LiveDiagnosticProtocol.decodeHondaLiveFrame(rx, ts)
-                        if (decoded != null) break
+                        if (decoded != null) {
+                            cachedHondaLiveCmd = cmd
+                            break
+                        }
                         delay(15L)
                     }
                     if (decoded != null) {
                         LivePollResult.Success(decoded)
                     } else {
-                        activeDiagProtocol = null
+                        resetDiagnosticSession()
                         LivePollResult.Error("Data sensor Honda belum terbaca atau checksum tidak valid.")
                     }
                 }
 
                 DiagnosticProtocolType.YAMAHA_KWP2000_EURO5 -> {
+                    ftdiDriver.setBaudRate(10400)
                     val frames = listOf(
                         LiveDiagnosticProtocol.YAMAHA_KWP_READ_DATA_01,
                         LiveDiagnosticProtocol.YAMAHA_KWP_READ_DATA_02,
@@ -319,26 +364,50 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
                     if (decoded != null) {
                         LivePollResult.Success(decoded)
                     } else {
-                        activeDiagProtocol = null
+                        resetDiagnosticSession()
                         LivePollResult.Error("Data sensor Yamaha KWP2000 belum terbaca.")
                     }
                 }
 
                 DiagnosticProtocolType.YAMAHA_CLASSIC_KLINE -> {
-                    val rx = transceive(LiveDiagnosticProtocol.YAMAHA_CLASSIC_POLL_LIVE, settings, "Yamaha Classic Live")
-                    val decoded = LiveDiagnosticProtocol.decodeYamahaLiveFrame(rx, ts)
+                    val classicBaud = activeYamahaBaudRate ?: 16040
+                    ftdiDriver.setBaudRate(classicBaud)
+
+                    val candidates = cachedYamahaLiveCmd?.let { cached ->
+                        listOf(cached) + LiveDiagnosticProtocol.YAMAHA_CLASSIC_POLL_CANDIDATES.filterNot { it.contentEquals(cached) }
+                    } ?: LiveDiagnosticProtocol.YAMAHA_CLASSIC_POLL_CANDIDATES
+
+                    var decoded: LiveEngineData? = null
+                    for (cmd in candidates) {
+                        val rx = transceive(cmd, settings, "Yamaha Classic Live ($classicBaud)")
+                        decoded = LiveDiagnosticProtocol.decodeYamahaLiveFrame(rx, ts)
+                        if (decoded != null) {
+                            cachedYamahaLiveCmd = cmd
+                            break
+                        }
+                        delay(15L)
+                    }
+
+                    // Fallback: read passive broadcast stream if ECU streams continuously without poll ACK
+                    if (decoded == null) {
+                        val passiveRx = ftdiDriver.read(timeoutMs = settings.responseTimeoutMs, maxBytes = 256)
+                        if (passiveRx.isNotEmpty()) {
+                            decoded = LiveDiagnosticProtocol.decodeYamahaLiveFrame(passiveRx, ts)
+                        }
+                    }
+
                     if (decoded != null) {
                         LivePollResult.Success(decoded)
                     } else {
-                        activeDiagProtocol = null
-                        LivePollResult.Error("Data sensor Yamaha FI Classic belum terbaca.")
+                        resetDiagnosticSession()
+                        LivePollResult.Error("Data sensor Yamaha FI Classic ($classicBaud bps) belum terbaca.")
                     }
                 }
 
                 null -> LivePollResult.Error("Sesi diagnostik belum aktif.")
             }
         } catch (e: IOException) {
-            activeDiagProtocol = null
+            resetDiagnosticSession()
             appendLog(LogDirection.ERROR, "Koneksi USB/FTDI terputus: ${e.message}")
             LivePollResult.Error("Koneksi FTDI terputus: ${e.message}")
         }
@@ -376,21 +445,36 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
                 val proto = activeDiagProtocol ?: initializeYamahaKlineBus(model.diagnosticProtocol, settings)
                     ?: return@withContext DtcReadResult.Error("ECU Yamaha tidak merespon inisialisasi K-Line.")
                 activeDiagProtocol = proto
-                val cmd = if (proto == DiagnosticProtocolType.YAMAHA_KWP2000_EURO5) {
-                    LiveDiagnosticProtocol.YAMAHA_KWP_READ_DTC
+                if (proto == DiagnosticProtocolType.YAMAHA_KWP2000_EURO5) {
+                    ftdiDriver.setBaudRate(10400)
+                    val rx = transceive(LiveDiagnosticProtocol.YAMAHA_KWP_READ_DTC, settings, "Yamaha Read DTC")
+                    if (rx.isEmpty()) {
+                        return@withContext DtcReadResult.Error("Tidak ada respon DTC dari ECU Yamaha.")
+                    }
+                    val dtcs = LiveDiagnosticProtocol.decodeYamahaDtcs(rx)
+                    appendLog(LogDirection.SUCCESS, "Pembacaan DTC Yamaha selesai (${dtcs.size} kode).")
+                    DtcReadResult.Success(dtcs)
                 } else {
-                    LiveDiagnosticProtocol.YAMAHA_CLASSIC_READ_DTC
+                    ftdiDriver.setBaudRate(activeYamahaBaudRate ?: 16040)
+                    var bestValidRx: ByteArray? = null
+                    for (cmd in LiveDiagnosticProtocol.YAMAHA_CLASSIC_DTC_CANDIDATES) {
+                        val rx = transceive(cmd, settings, "Yamaha Classic Read DTC")
+                        if (LiveDiagnosticProtocol.extractYamahaValidSubframe(rx, minSize = 5) != null ||
+                            hasMeaningfulKlineBytes(rx)
+                        ) {
+                            bestValidRx = rx
+                            break
+                        }
+                        delay(20L)
+                    }
+                    val rx = bestValidRx ?: return@withContext DtcReadResult.Error("Tidak ada respon DTC dari ECU Yamaha FI Classic.")
+                    val dtcs = LiveDiagnosticProtocol.decodeYamahaDtcs(rx)
+                    appendLog(LogDirection.SUCCESS, "Pembacaan DTC Yamaha FI Classic selesai (${dtcs.size} kode).")
+                    DtcReadResult.Success(dtcs)
                 }
-                val rx = transceive(cmd, settings, "Yamaha Read DTC")
-                if (rx.isEmpty()) {
-                    return@withContext DtcReadResult.Error("Tidak ada respon DTC dari ECU Yamaha.")
-                }
-                val dtcs = LiveDiagnosticProtocol.decodeYamahaDtcs(rx)
-                appendLog(LogDirection.SUCCESS, "Pembacaan DTC Yamaha selesai (${dtcs.size} kode).")
-                DtcReadResult.Success(dtcs)
             }
         } catch (e: IOException) {
-            activeDiagProtocol = null
+            resetDiagnosticSession()
             DtcReadResult.Error("Error USB FTDI: ${e.message}")
         }
     }
@@ -422,12 +506,24 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
                 val proto = activeDiagProtocol ?: initializeYamahaKlineBus(model.diagnosticProtocol, settings)
                     ?: return@withContext DtcReadResult.Error("ECU Yamaha tidak merespon inisialisasi K-Line.")
                 activeDiagProtocol = proto
-                val cmd = if (proto == DiagnosticProtocolType.YAMAHA_KWP2000_EURO5) {
-                    LiveDiagnosticProtocol.YAMAHA_KWP_READ_DTC
+                val rx = if (proto == DiagnosticProtocolType.YAMAHA_KWP2000_EURO5) {
+                    ftdiDriver.setBaudRate(10400)
+                    transceive(LiveDiagnosticProtocol.YAMAHA_KWP_READ_DTC, settings, "Yamaha Riwayat DTC")
                 } else {
-                    LiveDiagnosticProtocol.YAMAHA_CLASSIC_READ_DTC
+                    ftdiDriver.setBaudRate(activeYamahaBaudRate ?: 16040)
+                    var found: ByteArray = byteArrayOf()
+                    for (cmd in LiveDiagnosticProtocol.YAMAHA_CLASSIC_DTC_CANDIDATES) {
+                        val candidateRx = transceive(cmd, settings, "Yamaha Classic Riwayat DTC")
+                        if (LiveDiagnosticProtocol.extractYamahaValidSubframe(candidateRx, minSize = 5) != null ||
+                            hasMeaningfulKlineBytes(candidateRx)
+                        ) {
+                            found = candidateRx
+                            break
+                        }
+                        delay(20L)
+                    }
+                    found
                 }
-                val rx = transceive(cmd, settings, "Yamaha Riwayat DTC")
                 if (rx.isEmpty()) {
                     return@withContext DtcReadResult.Error("Tidak ada respon Riwayat DTC dari ECU Yamaha.")
                 }
@@ -439,7 +535,7 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
                 DtcReadResult.Success(historyDtcs)
             }
         } catch (e: IOException) {
-            activeDiagProtocol = null
+            resetDiagnosticSession()
             DtcReadResult.Error("Error USB FTDI: ${e.message}")
         }
     }
@@ -468,12 +564,23 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
             } else {
                 val proto = activeDiagProtocol ?: initializeYamahaKlineBus(model.diagnosticProtocol, settings)
                     ?: return@withContext Result.failure(IOException("ECU Yamaha tidak merespon inisialisasi."))
-                val cmd = if (proto == DiagnosticProtocolType.YAMAHA_KWP2000_EURO5) {
-                    LiveDiagnosticProtocol.YAMAHA_KWP_CLEAR_DTC
+                activeDiagProtocol = proto
+                val rx = if (proto == DiagnosticProtocolType.YAMAHA_KWP2000_EURO5) {
+                    ftdiDriver.setBaudRate(10400)
+                    transceive(LiveDiagnosticProtocol.YAMAHA_KWP_CLEAR_DTC, settings, "Yamaha Clear DTC")
                 } else {
-                    LiveDiagnosticProtocol.YAMAHA_CLASSIC_CLEAR_DTC
+                    ftdiDriver.setBaudRate(activeYamahaBaudRate ?: 16040)
+                    var found: ByteArray = byteArrayOf()
+                    for (cmd in LiveDiagnosticProtocol.YAMAHA_CLASSIC_CLEAR_DTC_CANDIDATES) {
+                        val candidateRx = transceive(cmd, settings, "Yamaha Classic Clear DTC")
+                        if (hasMeaningfulKlineBytes(candidateRx) || candidateRx.isNotEmpty()) {
+                            found = candidateRx
+                            break
+                        }
+                        delay(20L)
+                    }
+                    found
                 }
-                val rx = transceive(cmd, settings, "Yamaha Clear DTC")
                 if (rx.isEmpty()) {
                     return@withContext Result.failure(IOException("ECU Yamaha tidak merespon perintah Hapus DTC."))
                 }

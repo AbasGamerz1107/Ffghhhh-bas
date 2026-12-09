@@ -79,6 +79,7 @@ class FtdiUsbDriver(private val usbManager: UsbManager) {
     private var readEndpoint: UsbEndpoint? = null
     private var writeEndpoint: UsbEndpoint? = null
     private var activeDevice: UsbDevice? = null
+    private var activeIsHighSpeed: Boolean = false
 
     val isOpen: Boolean
         get() = connection != null && readEndpoint != null && writeEndpoint != null
@@ -145,6 +146,7 @@ class FtdiUsbDriver(private val usbManager: UsbManager) {
             val isHighSpeed = device.productId == 0x6010 ||
                 device.productId == 0x6011 ||
                 device.productId == 0x6014
+            activeIsHighSpeed = isHighSpeed
             setBaudRate(baudRate, isHighSpeed)
             setLatencyTimer(2)
             setDtrRts(enableDtrRts)
@@ -156,7 +158,7 @@ class FtdiUsbDriver(private val usbManager: UsbManager) {
     }
 
     @Throws(IOException::class)
-    fun setBaudRate(baudRate: Int, isHighSpeedChip: Boolean = false) {
+    fun setBaudRate(baudRate: Int, isHighSpeedChip: Boolean = activeIsHighSpeed) {
         val (value, index) = computeBaudDivisor(baudRate, isHighSpeedChip)
         controlTransfer(SIO_SET_BAUDRATE, value, index)
     }
@@ -264,6 +266,7 @@ class FtdiUsbDriver(private val usbManager: UsbManager) {
         readEndpoint = null
         writeEndpoint = null
         activeDevice = null
+        activeIsHighSpeed = false
     }
 
     @Throws(IOException::class)

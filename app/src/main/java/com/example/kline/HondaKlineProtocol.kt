@@ -63,22 +63,54 @@ object HondaKlineProtocol {
 
     /**
      * Single-wire K-Line ties TX and RX together, causing every transmitted byte
-     * to echo back immediately on RX. Strips exact leading TX echo if present.
+     * to echo back immediately on RX (sometimes preceded by 1-4 break/idle 0x00/0xFF bytes).
+     * Strips leading noise + TX echo cleanly if present.
      */
     fun stripTxEcho(txFrame: ByteArray, rxRaw: ByteArray): ByteArray {
-        if (rxRaw.size >= txFrame.size) {
-            var matches = true
-            for (i in txFrame.indices) {
-                if (rxRaw[i] != txFrame[i]) {
-                    matches = false
-                    break
+        if (txFrame.isEmpty() || rxRaw.isEmpty()) return rxRaw
+
+        // Skip up to 4 leading 0x00 / 0xFF glitch bytes from K-Line bus turn-around
+        var startOffset = 0
+        while (startOffset < rxRaw.size && startOffset < 4) {
+            val b = rxRaw[startOffset].toInt() and 0xFF
+            if (b != 0x00 && b != 0xFF) break
+            startOffset++
+        }
+
+        // First try exact match at index 0, then after leading glitch bytes
+        val candidateOffsets = if (startOffset == 0) intArrayOf(0) else intArrayOf(0, startOffset)
+        for (offset in candidateOffsets) {
+            if (rxRaw.size - offset >= txFrame.size) {
+                var matches = true
+                for (i in txFrame.indices) {
+                    if (rxRaw[offset + i] != txFrame[i]) {
+                        matches = false
+                        break
+                    }
+                }
+                if (matches) {
+                    val afterEcho = rxRaw.copyOfRange(offset + txFrame.size, rxRaw.size)
+                    // Also trim any stray leading 0x00/0xFF between echo and start of ECU frame
+                    var cleanStart = 0
+                    while (cleanStart < afterEcho.size && cleanStart < 2) {
+                        val b = afterEcho[cleanStart].toInt() and 0xFF
+                        if (b != 0x00 && b != 0xFF) break
+                        cleanStart++
+                    }
+                    return if (cleanStart > 0 && cleanStart < afterEcho.size) {
+                        afterEcho.copyOfRange(cleanStart, afterEcho.size)
+                    } else {
+                        afterEcho
+                    }
                 }
             }
-            if (matches) {
-                return rxRaw.copyOfRange(txFrame.size, rxRaw.size)
-            }
         }
-        return rxRaw
+
+        return if (startOffset in 1 until rxRaw.size) {
+            rxRaw.copyOfRange(startOffset, rxRaw.size)
+        } else {
+            rxRaw
+        }
     }
 
     /**
