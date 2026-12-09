@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.ShowChart
@@ -107,6 +108,7 @@ fun DiagnosaScreen(
     var isLiveMenuOpen by rememberSaveable { mutableStateOf(false) }
     var showTpsGraphSheet by remember { mutableStateOf(false) }
     var showDtcHistorySheet by remember { mutableStateOf(false) }
+    var showIgnitionPromptDialog by remember { mutableStateOf(false) }
     val diag = uiState.diagnosticState
     val live = diag.liveData
 
@@ -192,7 +194,7 @@ fun DiagnosaScreen(
                 LiveScannerControlCard(
                     diag = diag,
                     isEcuConnected = uiState.isEcuConnected,
-                    onInitEcu = onInitEcu,
+                    onInitEcu = { showIgnitionPromptDialog = true },
                     onToggleLiveScan = onToggleLiveScan,
                 )
 
@@ -293,6 +295,56 @@ fun DiagnosaScreen(
             },
             dismissButton = {
                 TextButton(onClick = onDismissClearDtc) {
+                    Text("Batal")
+                }
+            },
+        )
+    }
+
+    if (showIgnitionPromptDialog) {
+        val selectedMoto = uiState.selectedMotorcycle
+        val connectorHint = if (selectedMoto.brand == VehicleBrand.HONDA) {
+            "4-Pin DLC Honda"
+        } else {
+            "3-Pin / Euro5 DLC Yamaha"
+        }
+        AlertDialog(
+            onDismissRequest = { showIgnitionPromptDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.Key,
+                    contentDescription = null,
+                    tint = CautionAmber,
+                    modifier = Modifier.size(30.dp),
+                )
+            },
+            title = { Text("Hidupkan Kunci Kontak (ON)") },
+            text = {
+                Text(
+                    text = "Putar kunci kontak motor ${selectedMoto.name} (${selectedMoto.brand.label}) ke posisi ON sebelum memulai koneksi ECU.\n\nPastikan kabel FTDI OTG + Modul K-Line terpasang ke $connectorHint dengan pin K-Line dan massa (GND) terhubung baik.",
+                    style = MaterialTheme.typography.bodyLarge,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showIgnitionPromptDialog = false
+                        onInitEcu()
+                    },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("confirm_init_ecu_button"),
+                ) {
+                    Text("Kontak ON • Hubungkan")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showIgnitionPromptDialog = false },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("cancel_init_ecu_button"),
+                ) {
                     Text("Batal")
                 }
             },
@@ -573,7 +625,7 @@ private fun LiveScannerControlCard(
                     text = diag.liveStatusMessage ?: if (isEcuConnected) {
                         "ECU terhubung. Tekan MULAI LIVE untuk membaca sensor."
                     } else {
-                        "Tekan HUBUNGKAN ECU (INIT) untuk inisialisasi K-Line ke ECU."
+                        "Hidupkan Kunci Kontak (ON), lalu tekan HUBUNGKAN ECU untuk inisialisasi K-Line."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = if (diag.isLivePolling || isEcuConnected) {

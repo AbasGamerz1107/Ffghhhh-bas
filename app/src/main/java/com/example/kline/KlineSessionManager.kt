@@ -242,6 +242,7 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
         }
 
         val initTs = timeFormat.format(Date())
+        var fallbackSoftBaud: Int? = null
         for (proto in order) {
             if (proto == DiagnosticProtocolType.YAMAHA_KWP2000_EURO5) {
                 if (tryYamahaKwpInit(settings)) return proto
@@ -281,8 +282,7 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
                         return proto
                     }
 
-                    // 3) Probe Classic & KWP init/poll candidates; prefer decodable or checksum-valid frames
-                    var softMatchedBaud: Int? = null
+                    // 3) Probe Classic & KWP init/poll candidates; require decodable or checksum-valid frames
                     for (cmd in LiveDiagnosticProtocol.YAMAHA_CLASSIC_INIT_CANDIDATES) {
                         val (cleanRx, rawRx) = transceiveWithRaw(cmd, settings, "Yamaha Classic Init ($baud)")
                         val decoded = LiveDiagnosticProtocol.decodeYamahaLiveFrame(cleanRx, initTs)
@@ -300,18 +300,18 @@ class KlineSessionManager(private val ftdiDriver: FtdiUsbDriver) {
                             appendLog(LogDirection.SUCCESS, "ECU Yamaha FI Classic terhubung ($baud bps): ${validSub.toHexString()}")
                             return proto
                         }
-                        if (hasMeaningfulKlineBytes(cleanRx) && softMatchedBaud == null) {
-                            softMatchedBaud = baud
+                        if (hasMeaningfulKlineBytes(cleanRx) && fallbackSoftBaud == null) {
+                            fallbackSoftBaud = baud
                         }
                         delay(10L)
                     }
-                    if (softMatchedBaud != null) {
-                        activeYamahaBaudRate = softMatchedBaud
-                        appendLog(LogDirection.INFO, "Respon non-standar Yamaha FI terdeteksi ($softMatchedBaud bps), lanjut probing live...")
-                        return proto
-                    }
                 }
             }
+        }
+        if (fallbackSoftBaud != null) {
+            activeYamahaBaudRate = fallbackSoftBaud
+            appendLog(LogDirection.INFO, "Respon non-standar Yamaha FI terdeteksi ($fallbackSoftBaud bps), lanjut probing live...")
+            return DiagnosticProtocolType.YAMAHA_CLASSIC_KLINE
         }
         return null
     }

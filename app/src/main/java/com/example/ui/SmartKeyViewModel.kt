@@ -377,7 +377,7 @@ class SmartKeyViewModel(application: Application) : AndroidViewModel(application
                     diagnosticState = it.diagnosticState.copy(
                         isInitializingEcu = true,
                         liveError = null,
-                        liveStatusMessage = "Mengirim pulsa ECU Init K-Line ke ${moto.name}...",
+                        liveStatusMessage = "Hidupkan Kunci Kontak ON • Mengirim pulsa ECU Init K-Line ke ${moto.name}...",
                     ),
                 )
             }

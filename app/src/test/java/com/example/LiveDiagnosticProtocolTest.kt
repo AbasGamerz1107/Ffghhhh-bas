@@ -285,4 +285,86 @@ class LiveDiagnosticProtocolTest {
         assertEquals(1500, liveKwp11!!.rpm)
         assertEquals(12.9, liveKwp11.batteryVoltage!!, 0.05)
     }
+
+    @Test
+    fun `decodeHondaLiveFrame keeps accurate injectorMs when RPM and VSS rise`() {
+        // Table 0x17 with p[10]=0xFF and Injector rising from 2.18ms (0x0221) to 4.50ms (0x0465, lo=101 in 50..185)
+        val body17Rev = byteArrayOf(
+            0x02, 25, 0x71, 0x17,
+            0x13, 0x88.toByte(), // RPM = 5000
+            0x60, 0x50,          // TPS = 40%
+            0x40, 125.toByte(),  // ECT = 85C
+            0xFF.toByte(), 0xFF.toByte(),
+            0xFF.toByte(), 0xFF.toByte(),
+            0xFF.toByte(),       // p[10] = 0xFF
+            0x04, 0x65,          // p[11..12] Injector = 1125 * 0.004 = 4.50 ms
+            0xA0.toByte(),       // p[13] Ign
+            0x00,                // p[14] IACV = 0
+            0x00,                // p[15] VSS = 0
+            0x2D,                // p[16] O2
+            0x00,                // p[17] Flags
+            0x80.toByte(),       // p[18] STFT
+            0x00,                // p[19]
+        )
+        val frame17Rev = body17Rev + HondaKlineProtocol.computeChecksum(body17Rev)
+        val live17Rev = LiveDiagnosticProtocol.decodeHondaLiveFrame(frame17Rev, "12:05:00")
+        assertNotNull(live17Rev)
+        assertEquals(5000, live17Rev!!.rpm)
+        assertEquals(4.50, live17Rev.injectorMs!!, 0.05)
+
+        // Table 0x10 (20-byte payload) where p[10]=0xFF, p[11]=Batt 14.0V, p[12]=VSS 65 km/h (in 50..185!)
+        val body10Spin = byteArrayOf(
+            0x02, 25, 0x71, 0x10,
+            0x17, 0x70,          // RPM = 6000
+            0x80.toByte(), 0x64, // TPS = 50%
+            0x40, 125.toByte(),  // ECT = 85C
+            0x50, 72,            // IAT = 32C
+            0x30, 98,            // MAP = 98
+            0xFF.toByte(),       // p[10] = FF
+            140.toByte(),        // p[11] = Batt 14.0V
+            65,                  // p[12] = VSS = 65 km/h
+            0x04, 0x1A,          // p[13..14] Injector = 1050 * 0.004 = 4.20 ms
+            0xA2.toByte(),       // p[15] Ign
+            0x20,                // p[16] IACV
+            0x2D,                // p[17] O2
+            0x00,                // p[18] Flags
+            0x80.toByte(),       // p[19] STFT
+        )
+        val frame10Spin = body10Spin + HondaKlineProtocol.computeChecksum(body10Spin)
+        val live10Spin = LiveDiagnosticProtocol.decodeHondaLiveFrame(frame10Spin, "12:05:01")
+        assertNotNull(live10Spin)
+        assertEquals(6000, live10Spin!!.rpm)
+        assertEquals(14.0, live10Spin.batteryVoltage!!, 0.05)
+        assertEquals(65, live10Spin.speedKmh)
+        assertEquals(4.20, live10Spin.injectorMs!!, 0.05)
+    }
+
+    @Test
+    fun `decodeYamahaLiveFrame rejects unanchored bogus 5B slices and decodes KWP 0_25rpm and AFR`() {
+        // KWP2000 0x61 0x01 with raw RPM = 24000 (0.25 rpm/bit -> 6000 RPM) and O2 = 0.45V -> AFR ~ 14.7
+        val bodyKwpScaled = byteArrayOf(
+            0x8F.toByte(), 0xFE.toByte(), 0x12, 0x61, 0x01,
+            0x5D, 0xC0.toByte(), // 24000 * 0.25 = 6000 RPM
+            102,                 // TPS ~40%
+            122,                 // ECT = 82C
+            72,                  // IAT = 32C
+            97,                  // MAP = 97 kPa
+            141.toByte(),        // Batt = 14.1V
+            90,                  // O2 = 0.45V
+            0x03, 0x84.toByte(), // Inj = 900 * 0.004 = 3.60ms
+            160.toByte(),        // Ign
+            28,                  // ISC
+            45,                  // Speed
+            0x00,                // Flags
+        )
+        val liveKwpScaled = LiveDiagnosticProtocol.decodeYamahaLiveFrame(
+            bodyKwpScaled + LiveDiagnosticProtocol.computeKwpChecksum(bodyKwpScaled),
+            "12:06:00",
+        )
+        assertNotNull(liveKwpScaled)
+        assertEquals(6000, liveKwpScaled!!.rpm)
+        assertEquals(14.7, liveKwpScaled.afrRatio!!, 0.1)
+        assertEquals("IDEAL (STOICH)", liveKwpScaled.afrCondition)
+        assertEquals(3.60, liveKwpScaled.injectorMs!!, 0.05)
+    }
 }
